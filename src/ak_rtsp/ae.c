@@ -81,8 +81,24 @@ void ae_report_stats(int lum, uint32_t hw_exp, uint32_t hw_sgain, uint32_t hw_is
  * -- confirmed stable on real hardware via the serial_console_dotnet app's
  * AE sliders, baked in as the new compile-time defaults for this deployment
  * (previously stable_range=hold_range=speed=10, exp_max=AE_EXP_MAX/32767). */
-static ae_tuning_t g_tuning = { .stable_range = 4, .hold_range = 4, .speed = 7,
-                                 .exp_max = 1039, .enabled = 1 };
+/*
+ * Exposure attr public section layout (pub = expo + 0x1c), confirmed from
+ * stock anyka_ipc: ak_vpss_wait_exp_stable() logs pub+0x00 as
+ * "exp_time_max" and pub+0x20 as "exp_step"; ak_vpss_set_ae_attr()
+ * validates two exp_time words, then six gains (>=256), then exp_step:
+ *   pub[0] exp_time_max   (conf: 2284 = VTS @15fps)
+ *   pub[1] exp_time_min   (conf: 2)
+ *   pub[2..7] gains, pub[8] exp_step (= exp_time_max*fps/100, 10 ms @50 Hz)
+ *   pub[9] stable_range, pub[10] hold_range, pub[11] speed, pub[12] target lumi
+ *
+ * The previous defaults wrote exp_max=1039 into pub[1], i.e. they raised the
+ * exposure FLOOR to 1039 lines: permanent over-exposure in bright scenes and
+ * an AE that could never go below it. Stock anyka_ipc never calls
+ * ak_vpss_set_ae_attr() at all -- it sends the conf's AE block as-is
+ * (isp_set_attr, module 0x14) -- so the defaults are now "no override".
+ */
+static ae_tuning_t g_tuning = { .stable_range = 0, .hold_range = 0, .speed = 0,
+                                 .exp_max = 0, .enabled = 1 };
 
 void ae_get_tuning(ae_tuning_t *out) { *out = g_tuning; }
 
@@ -90,14 +106,20 @@ int ae_set_tuning(const ae_tuning_t *in)
 {
     g_tuning = *in;
 
+    /* Nothing overridden: leave the conf-loaded AE attr untouched (stock). */
+    if (g_tuning.exp_max <= 0 && g_tuning.stable_range <= 0 &&
+        g_tuning.hold_range <= 0 && g_tuning.speed <= 0)
+        return 0;
+
     static uint8_t expo[0x720];
     memset(expo, 0, sizeof(expo));
     if (isp_tunnel(ISP_INNER_GET_EXPOSURE, expo) != 0) return -1;
     uint32_t *pub = (uint32_t *)(expo + 0x1c);
-    pub[1]  = g_tuning.exp_max;
-    pub[9]  = g_tuning.stable_range;
-    pub[10] = g_tuning.hold_range;
-    pub[11] = g_tuning.speed;
+    /* pub[1] (exp_time_min) is never written, like stock. */
+    if (g_tuning.exp_max > 0)      pub[0]  = (uint32_t)g_tuning.exp_max;
+    if (g_tuning.stable_range > 0) pub[9]  = (uint32_t)g_tuning.stable_range;
+    if (g_tuning.hold_range > 0)   pub[10] = (uint32_t)g_tuning.hold_range;
+    if (g_tuning.speed > 0)        pub[11] = (uint32_t)g_tuning.speed;
     return isp_tunnel(ISP_INNER_SET_EXPOSURE, expo);
 }
 
@@ -127,8 +149,8 @@ int ae_init_isp_params(void)
     }
     uint32_t *priv = (uint32_t *)expo;
     uint32_t *pub  = (uint32_t *)(expo + 0x1c);
-    printf("[ae] init: priv[exp=%u type=%u sgain=%u] pub[emax=%u sgain_max=%u]\n",
-           priv[1], priv[2], priv[3], pub[1], pub[3]);
+    printf("[ae] init: priv[exp=%u type=%u sgain=%u] pub[emax=%u emin=%u]\n",
+           priv[1], priv[2], priv[3], pub[0], pub[1]);
     /* pub[8..12] = exp_step, exp_stable_range, exp_hold_range, exp_speed,
      * anti_flicker_target_lumi. Never touched before
      * now — log the raw sensor_isp.conf defaults so we know what we're
@@ -182,8 +204,8 @@ int ae_init_isp_params(void)
     memset(expo, 0, sizeof(expo));
     if (isp_tunnel(ISP_INNER_GET_EXPOSURE, expo) == 0) {
         uint32_t *pub2 = (uint32_t *)(expo + 0x1c);
-        printf("[ae] readback: pub[emax=%u step=%u stable_range=%u hold_range=%u speed=%u]\n",
-               pub2[1], pub2[8], pub2[9], pub2[10], pub2[11]);
+        printf("[ae] readback: pub[emax=%u emin=%u step=%u stable_range=%u hold_range=%u speed=%u]\n",
+               pub2[0], pub2[1], pub2[8], pub2[9], pub2[10], pub2[11]);
     }
 
     /* Manual WB — fixes blue cast. Day gains; night.c switches to neutral
@@ -191,17 +213,14 @@ int ae_init_isp_params(void)
     if (isp_set_wb_manual(460, 256, 504) == 0)
         printf("[ae] SET_WB OK\n");
 
-    /* Frame timing — tells ISP AE the sensor's VTS (2284 lines per frame).
-     * This is the DAY config; night.c reconfigures to {10fps, vts=3426}
-     * when it engages night mode (Ghidra + isp_hook-confirmed values from
-     * stock anyka_ipc). */
-    uint32_t frame_rate[4] = {15, 2284, 8, 15};
-    if (isp_tunnel(ISP_INNER_SET_FRAME_RATE, frame_rate) == 0)
-        printf("[ae] SET_FRAME_RATE OK (15fps, vts=2284)\n");
-
-    uint32_t fps[4] = {15, 0, 0, 15};
-    if (isp_tunnel(ISP_INNER_SET_SENSOR_FPS, fps) == 0)
-        printf("[ae] SET_SENSOR_FPS OK\n");
+    /* Frame timing — the full 24-byte FRAME_RATE struct from the conf's AE
+     * block was already sent by isp_pipeline_init() (stock isp_set_attr,
+     * module 0x14). The old hardcoded uint32_t[4] here was 8 bytes short of
+     * that struct, so the driver read stack garbage for the low-light
+     * max_exp_time / switch gain. Only the sensor fps remains, taken from
+     * that same conf struct like stock init_fps_info(). */
+    if (isp_apply_conf_sensor_fps() == 0)
+        printf("[ae] SET_SENSOR_FPS OK (%u fps from sensor_isp.conf)\n", isp_conf_fps());
 
     /* AWB_EX — correct 5124-byte payload from sensor_isp.conf.
      * Previous 16/256-byte buffers caused EFAULT; kernel reads 0x1404 bytes. */
