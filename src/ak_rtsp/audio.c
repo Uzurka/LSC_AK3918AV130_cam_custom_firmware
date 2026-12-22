@@ -629,21 +629,29 @@ int audio_start(void)
 void audio_stop(void)
 {
     if (g_talk_thread_running) {
+        printf("[audio] Stopping talkback thread...\n");
+        fflush(stdout);
         g_talk_thread_running = 0;
         pthread_join(g_talk_tid, NULL);
     }
-    g_playback_running = 0;
     if (g_playback_thread_started) {
+        printf("[audio] Stopping playback silence thread...\n");
+        fflush(stdout);
+        g_playback_running = 0;
         pthread_join(g_playback_tid, NULL);
         g_playback_thread_started = 0;
     }
 
-    g_audio_running = 0;
     if (g_audio_thread_started) {
+        printf("[audio] Stopping audio capture thread...\n");
+        fflush(stdout);
+        g_audio_running = 0;
         pthread_join(g_audio_tid, NULL);
         g_audio_thread_started = 0;
     }
     audio_close();
+    printf("[audio] All audio threads stopped and devices closed\n");
+    fflush(stdout);
 }
 
 int audio_get_frame(int16_t *buf, size_t max_samples, size_t *out_samples)
