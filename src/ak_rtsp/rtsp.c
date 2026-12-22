@@ -21,6 +21,7 @@
 #include "ak_ioctls.h"
 #include "audio.h"
 #include "rtsp.h"
+#include "ak_time.h"
 
 /* -------------------------------------------------------------------------
  * Client connection context conforming to SmolRTSP_Controller interface
@@ -215,7 +216,7 @@ static void Client_describe(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request
         "c=IN IP4 0.0.0.0\r\n"
         "a=rtpmap:97 L16/%d/%d\r\n"
         "a=control:streamid=1\r\n",
-        (unsigned long long)time(NULL), (unsigned long long)time(NULL),
+        (unsigned long long)ak_real_sec(), (unsigned long long)ak_real_sec(),
         AUDIO_SAMPLE_RATE, AUDIO_CHANNELS);
 
     smolrtsp_header(ctx, SMOLRTSP_HEADER_CONTENT_TYPE, "application/sdp");
@@ -506,11 +507,11 @@ static void send_audio_frame(Client *client)
 static void send_one_rtcp_sr(SmolRTSP_RtpTransport *transport, int rtcp_fd) {
     if (!transport || rtcp_fd < 0) return;
 
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    uint32_t rt_sec = 0, rt_nsec = 0;
+    ak_clock_get(CLOCK_REALTIME, &rt_sec, &rt_nsec);   /* see ak_time.h */
     /* Unix epoch (1970) -> NTP epoch (1900): RFC 3550 §4. */
-    uint32_t ntp_sec  = (uint32_t)ts.tv_sec + 2208988800u;
-    uint32_t ntp_frac = (uint32_t)(((uint64_t)ts.tv_nsec << 32) / 1000000000ull);
+    uint32_t ntp_sec  = rt_sec + 2208988800u;
+    uint32_t ntp_frac = (uint32_t)(((uint64_t)rt_nsec << 32) / 1000000000ull);
 
     SmolRTSP_RtcpSr sr = {
         .padding     = false,
@@ -532,7 +533,7 @@ static void send_one_rtcp_sr(SmolRTSP_RtpTransport *transport, int rtcp_fd) {
  * RTCP_SR_INTERVAL_SEC seconds. Called once per client-loop iteration —
  * cheap to call every time since it no-ops between intervals. */
 static void send_rtcp_reports(Client *client) {
-    time_t now = time(NULL);
+    time_t now = (time_t)ak_real_sec();
     if (now < client->next_rtcp_sr_sec) return;
     client->next_rtcp_sr_sec = now + RTCP_SR_INTERVAL_SEC;
 

@@ -9,6 +9,7 @@
 #include "ircut.h"
 #include "ae.h"
 #include "night.h"
+#include "ak_time.h"
 
 /* -------------------------------------------------------------------------
  * Auto day/night mode.
@@ -73,9 +74,7 @@ int  night_is_night(void) { return g_is_night; }
 
 static long long now_ms(void)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    return ak_mono_ms();   /* libc clock_gettime is unreliable here, see ak_time.h */
 }
 
 static void set_frame_rate(int fps, int vts)
