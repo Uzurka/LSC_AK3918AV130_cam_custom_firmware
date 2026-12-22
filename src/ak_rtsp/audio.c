@@ -156,7 +156,7 @@ static uint32_t g_talk_head, g_talk_tail;           /* head = write, tail = read
  * 6 (DAC+LINEIN) also routes the analog input straight to the speaker
  * (feedback/larsen), so DAC only is the default. */
 static talk_cfg_t g_talk_cfg = { .gain = 5, .channels = 2, .src = 4,
-                                 .period_bytes = 16384, .duplex = 0 };
+                                 .period_bytes = 512, .duplex = 0 };
 
 static int g_mic_gain = 2;   /* value audio_init_capture() sets ("SET_PERIODS(2)") */
 

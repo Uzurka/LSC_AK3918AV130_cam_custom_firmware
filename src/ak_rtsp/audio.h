@@ -57,7 +57,7 @@ typedef struct {
     int channels;   /* 1 or 2: sample layout the playback stream expects (default 2) */
     int src;        /* mixer routing while talking (default 6 = DAC+LINEIN) */
     int period_bytes; /* PREPARE period size when talk drives the device itself
-                       * (default 16384, aoplay's validated value; smaller = less
+                       * (default 512, validated on LSC camera; smaller = less
                        * latency but untested on hardware) */
     int duplex;     /* 0 = half-duplex: mic stream muted while the speaker is
                      * active (no echo of your own voice, default);
