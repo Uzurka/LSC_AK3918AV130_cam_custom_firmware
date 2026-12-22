@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <stddef.h>
 
 /* -------------------------------------------------------------------------
  * AK3918AV130 confirmed kernel ioctl codes (reversed from anyka_ipc).
@@ -616,3 +617,125 @@ struct akpcm_pars {
  * missing from our own capture sequence prior to §23 — a strong candidate
  * for (part of) the actual fix for capture's read() EPERM. */
 #define AKPCM_IOC_RESET_BUF     0x000050e3  /* _IO('P',0xe3) */
+
+/* -------------------------------------------------------------------------
+ * Hardware OSD & ION DMA subsystem (Anyka AK3918AV130)
+ *
+ * Reversed from stock anyka_ipc and kernel module ak_isp.ko.
+ * Tunneled through ISP_IOCTL_CMD (0xc0cc5616) with
+ * inner_cmd = ISP_INNER_OSD_USER_PARAMS (0x4004496d).
+ * All secondary inner payloads are 132 bytes (0x84).
+ * ------------------------------------------------------------------------- */
+
+/* OSD secondary sub-commands */
+#define ISP_SUB_CMD_OSD_PALETTE    0x4005490a  /* Set color table (16 colors ARGB/AYUV) */
+#define ISP_SUB_CMD_OSD_CTRL       0x40045003  /* Configure OSD region (pos, size, bpp, DMA) */
+#define ISP_SUB_CMD_OSD_BUF        0x40045004  /* Switch active display buffer (ping/pong) */
+#define ISP_SUB_CMD_OSD_GET_BUF    0x80045005  /* Query active display buffer address */
+#define ISP_SUB_CMD_OSD_GET_CTRL   0x80045006  /* No-op in this BSP kernel: returns 0 without readback */
+
+/* ION memory allocator (/dev/ion) — Anyka extended 28-byte allocation struct */
+#define ION_IOC_ALLOC              0xc01c4900  /* _IOWR('I', 0, struct ak_ion_alloc_data) */
+#define ION_IOC_FREE               0xc0044901  /* _IOWR('I', 1, struct ak_ion_handle_data) */
+#define ION_IOC_SHARE              0xc0084904  /* _IOWR('I', 4, struct ak_ion_fd_data) */
+#define DMA_BUF_IOCTL_SYNC_AK      0x40106200  /* _IOW('b', 0, struct dma_buf_sync_ak[16]) */
+
+/* ION allocation request (28 bytes) — kernel writes back paddr at +0x14 */
+struct ak_ion_alloc_data {
+    uint32_t len;            /* +0x00: allocation size in bytes */
+    uint32_t align;          /* +0x04: byte alignment (e.g. 32) */
+    uint32_t heap_id_mask;   /* +0x08: heap mask (0xff = any heap) */
+    uint32_t flags;          /* +0x0c: 4 = non-cached (write-combine), 3 = cached */
+    int32_t  handle;         /* +0x10: [out] ion handle */
+    uint32_t paddr;          /* +0x14: [out] hardware physical DMA address */
+    uint32_t kaddr;          /* +0x18: [out] kernel virtual address */
+} __attribute__((packed));
+
+struct ak_ion_handle_data {
+    int32_t  handle;         /* +0x00: ion handle to free */
+} __attribute__((packed));
+
+struct ak_ion_fd_data {
+    int32_t  handle;         /* +0x00: in: ion handle */
+    int32_t  fd;             /* +0x04: out: exported dma-buf fd */
+} __attribute__((packed));
+
+/* DMA-BUF sync struct (16 bytes on this BSP kernel, NOT standard Linux 8 bytes).
+ * In anyka_ipc (osal_dma_mem_sync_end @ 0x1e5e6c), flags is set to 15 (0x0f).
+ * In mainline Linux, DMA_BUF_SYNC_START is 0 and DMA_BUF_SYNC_END is 4;
+ * the exact semantic breakdown of bits 3 and 4 in Anyka's BSP remains proprietary/unconfirmed. */
+struct dma_buf_sync_ak {
+    uint64_t flags;          /* +0x00: observed value 15 (0x0f) */
+    uint32_t offset;         /* +0x08: byte offset */
+    uint32_t length;         /* +0x0c: byte count */
+} __attribute__((packed));
+
+/* -------------------------------------------------------------------------
+ * OSD Request structures (132 bytes each)
+ * ------------------------------------------------------------------------- */
+
+/* Palette configuration (132 bytes) — sub-command 0x4005490a */
+struct ak_osd_palette_req {
+    uint32_t cmd;            /* +0x00: ISP_SUB_CMD_OSD_PALETTE (0x4005490a) */
+    uint32_t colors[16];     /* +0x04..+0x43: 16 colors (Y | U<<8 | V<<16 | A<<24) */
+    uint8_t  _pad0[16];      /* +0x44..+0x53: zeros */
+    uint32_t table_type;     /* +0x54: 0 = OSD palette (1 = mask, 2 = border) */
+    uint8_t  _pad1[44];      /* +0x58..+0x83: zeros (pads to 132 bytes) */
+} __attribute__((packed));
+
+/* OSD Region Control (132 bytes) — sub-command 0x40045003 */
+struct ak_osd_ctrl_req {
+    uint32_t cmd;            /* +0x00: ISP_SUB_CMD_OSD_CTRL (0x40045003) */
+    uint32_t channel_id;     /* +0x04: 0 = main channel (1080p), 1 = sub */
+    uint32_t region_id;      /* +0x08: 0..3 (up to 4 independent regions) */
+    uint32_t enable;         /* +0x0c: 1 = enabled, 0 = disabled */
+    uint32_t total_buf_size; /* +0x10: total DMA bytes allocated (3 * slice_size) */
+    uint16_t start_x;        /* +0x14: horizontal position (even) */
+    uint16_t start_y;        /* +0x16: vertical position (even) */
+    uint16_t width;          /* +0x18: region width (multiple of 16) */
+    uint16_t height;         /* +0x1a: region height (even) */
+    uint32_t alpha;          /* +0x1c: global alpha scaling (0..15) */
+    uint16_t color_format;   /* +0x20: 0=1bpp, 1=2bpp, 2=4bpp (16 colors) */
+    uint16_t _reserved;      /* +0x22: 0 */
+    uint32_t paddr;         /* +0x24: physical base of DMA allocation */
+    uint32_t vaddr;         /* +0x28: user-space virtual base of DMA allocation */
+    uint8_t  _pad[88];       /* +0x2c..+0x83: zeros (pads to 132 bytes) */
+} __attribute__((packed));
+
+/* OSD Buffer Display Switch (132 bytes) — sub-command 0x40045004.
+ * Disassembly of node_pp_set_osd_buf (@ 0x1f30c) shows it accesses:
+ *   [r6 + 0]  -> channel_id (offset +0x04)
+ *   [r6 + 4]  -> region_id  (offset +0x08)
+ *   [r6 + 32] -> paddr      (offset +0x24) */
+struct ak_osd_buf_req {
+    uint32_t cmd;            /* +0x00: ISP_SUB_CMD_OSD_BUF (0x40045004) */
+    uint32_t channel_id;     /* +0x04: 0 = main channel, 1 = sub (read at r6 + 0) */
+    uint32_t region_id;      /* +0x08: 0..3 (read at r6 + 4) */
+    uint8_t  _pad0[24];      /* +0x0c..+0x23: unaccessed by node_pp_set_osd_buf */
+    uint32_t paddr;          /* +0x24: active physical DMA buffer address (read at r6 + 32) */
+    uint32_t vaddr;          /* +0x28: virtual buffer address returned by GET_BUF */
+    uint8_t  _pad1[88];      /* +0x2c..+0x83: padding */
+} __attribute__((packed));
+
+/* ABI Static Assertions */
+_Static_assert(sizeof(struct ak_ion_alloc_data) == 28, "ak_ion_alloc_data size != 28");
+_Static_assert(offsetof(struct ak_ion_alloc_data, paddr) == 20, "ak_ion_alloc_data paddr offset != 20");
+_Static_assert(sizeof(struct ak_ion_fd_data) == 8, "ak_ion_fd_data size != 8");
+_Static_assert(sizeof(struct dma_buf_sync_ak) == 16, "dma_buf_sync_ak size != 16");
+
+_Static_assert(sizeof(struct ak_osd_palette_req) == 132, "ak_osd_palette_req size != 132");
+_Static_assert(offsetof(struct ak_osd_palette_req, colors) == 4, "ak_osd_palette_req colors offset != 4");
+_Static_assert(offsetof(struct ak_osd_palette_req, table_type) == 84, "ak_osd_palette_req table_type offset != 84");
+
+_Static_assert(sizeof(struct ak_osd_ctrl_req) == 132, "ak_osd_ctrl_req size != 132");
+_Static_assert(offsetof(struct ak_osd_ctrl_req, total_buf_size) == 16, "ak_osd_ctrl_req total_buf_size offset != 16");
+_Static_assert(offsetof(struct ak_osd_ctrl_req, start_x) == 20, "ak_osd_ctrl_req start_x offset != 20");
+_Static_assert(offsetof(struct ak_osd_ctrl_req, width) == 24, "ak_osd_ctrl_req width offset != 24");
+_Static_assert(offsetof(struct ak_osd_ctrl_req, alpha) == 28, "ak_osd_ctrl_req alpha offset != 28");
+_Static_assert(offsetof(struct ak_osd_ctrl_req, color_format) == 32, "ak_osd_ctrl_req color_format offset != 32");
+_Static_assert(offsetof(struct ak_osd_ctrl_req, paddr) == 36, "ak_osd_ctrl_req paddr offset != 36");
+_Static_assert(offsetof(struct ak_osd_ctrl_req, vaddr) == 40, "ak_osd_ctrl_req vaddr offset != 40");
+
+_Static_assert(sizeof(struct ak_osd_buf_req) == 132, "ak_osd_buf_req size != 132");
+_Static_assert(offsetof(struct ak_osd_buf_req, paddr) == 36, "ak_osd_buf_req paddr offset != 36");
+_Static_assert(offsetof(struct ak_osd_buf_req, vaddr) == 40, "ak_osd_buf_req vaddr offset != 40");

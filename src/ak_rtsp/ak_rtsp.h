@@ -5,6 +5,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <signal.h>
 #include <sys/mman.h>
 
 /* -------------------------------------------------------------------------
@@ -67,3 +68,6 @@ extern uint32_t  g_vi_sub_mmap_offsets[VI_SUB_BUF_COUNT]; /* QUERYBUF.m_offset â
 #define VI_TD_BUF_COUNT  2
 extern void     *g_vi_td_bufs[VI_TD_BUF_COUNT];
 extern uint32_t  g_vi_td_buf_sizes[VI_TD_BUF_COUNT];
+
+/* Clean process shutdown flag (set by SIGTERM / SIGINT handlers) */
+extern volatile sig_atomic_t g_stop_requested;

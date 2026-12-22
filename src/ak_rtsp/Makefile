@@ -35,6 +35,7 @@ FORCE:
 ASM_SRCS = arm_atomics.S
 SRCS    = main.c \
           isp.c \
+          osd.c \
           vi.c \
           venc.c \
           audio.c \

@@ -1,3 +1,4 @@
+#include "osd.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -694,8 +695,10 @@ void handle_client(int client_fd, struct sockaddr_storage *client_addr,
     size_t buf_len = 0;
 
     printf("[ak_rtsp] Client connected\n");
+    fflush(stdout);
 
-    while (client_fd >= 0) {
+    while (client_fd >= 0 && !g_stop_requested) {
+        osd_tick();
         struct pollfd pfds[2];
         pfds[0].fd = client_fd;
         pfds[0].events = POLLIN;
@@ -703,10 +706,14 @@ void handle_client(int client_fd, struct sockaddr_storage *client_addr,
         pfds[1].fd = client.bc_udp_fd;          /* -1 is ignored by poll() */
         pfds[1].events = POLLIN;
         pfds[1].revents = 0;
-        int poll_ret = poll(pfds, 2, client.is_playing ? 0 : 5000);
+        /* Idle timeout reduced to 500ms (from 5000ms) for responsive shutdown */
+        int poll_ret = poll(pfds, 2, client.is_playing ? 0 : 500);
 
         if (poll_ret < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR) {
+                if (g_stop_requested) break;
+                continue;
+            }
             perror("poll");
             break;
         }
@@ -783,9 +790,12 @@ void handle_client(int client_fd, struct sockaddr_storage *client_addr,
             }
         }
 
+        if (g_stop_requested) break;
+
         if (client.is_playing) {
             if (send_video_frame(&client) < 0) {
                 printf("[ak_rtsp] Error sending frame, closing\n");
+                fflush(stdout);
                 break;
             }
             send_audio_frame(&client); /* no-op until the audio track is SETUP */
@@ -795,5 +805,6 @@ void handle_client(int client_fd, struct sockaddr_storage *client_addr,
 
     VCALL(DYN(Client, SmolRTSP_Droppable, &client), drop);
     close(client_fd);
-    printf("[ak_rtsp] Client connection closed\n");
+    printf("[ak_rtsp] Client connection closed%s\n", g_stop_requested ? " (shutdown requested)" : "");
+    fflush(stdout);
 }

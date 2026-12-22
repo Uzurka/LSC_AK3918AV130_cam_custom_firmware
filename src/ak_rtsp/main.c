@@ -27,6 +27,7 @@
 #include "audio.h"
 #include "rtsp.h"
 #include "version.h"
+#include "osd.h"
 
 /* -------------------------------------------------------------------------
  * Frame grab — triggered by SIGUSR1
@@ -37,7 +38,21 @@
 static volatile sig_atomic_t g_grab_request = 0;
 static int                   g_grab_counter = 0;
 
-static void sigusr1_handler(int sig) { (void)sig; g_grab_request = 1; }
+/* Clean shutdown request flag (SIGTERM, SIGINT) */
+volatile sig_atomic_t g_stop_requested = 0;
+
+/* Signal handlers strictly adhere to async-signal-safety (only set flag) */
+static void sigterm_handler(int sig)
+{
+    (void)sig;
+    g_stop_requested = 1;
+}
+
+static void sigusr1_handler(int sig)
+{
+    (void)sig;
+    g_grab_request = 1;
+}
 
 /* -------------------------------------------------------------------------
  * Global state definitions (declared extern in ak_rtsp.h)
@@ -112,12 +127,31 @@ static void close_devices(void)
     int i;
     uint32_t chn_id = 0;
 
+    /* 1. Tell ISP PP hardware to disable OSD region while g_isp_fd is still valid */
+    int osd_dis_ret = osd_disable();
+
+    /* 2. Stop encoder */
     ioctl(g_chn0_fd, VENC_IOCTL_DEACTIVATE, &chn_id);
 
+    /* 3. Stop capture pipeline (STREAMOFF on all VI channels) and check returns */
     int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    ioctl(g_vid_main, VI_IOCTL_STREAMOFF, &type);
-    ioctl(g_vid_sub,  VI_IOCTL_STREAMOFF, &type);
-    ioctl(g_vid_td,   VI_IOCTL_STREAMOFF, &type);
+    int off_main = ioctl(g_vid_main, VI_IOCTL_STREAMOFF, &type);
+    int off_sub  = ioctl(g_vid_sub,  VI_IOCTL_STREAMOFF, &type);
+    int off_td   = ioctl(g_vid_td,   VI_IOCTL_STREAMOFF, &type);
+    if (off_main < 0) perror("VI_IOCTL_STREAMOFF main");
+    if (off_sub  < 0) perror("VI_IOCTL_STREAMOFF sub");
+    if (off_td   < 0) perror("VI_IOCTL_STREAMOFF td");
+
+    /* 4. Allow any in-flight PP DMA cycle to finish (1 full frame at 15-20 fps) */
+    usleep(50000);
+
+    /* 5. If disable succeeded and main capture stopped, hardware is confirmed idle */
+    if (osd_dis_ret == 0 && off_main == 0) {
+        osd_confirm_idle();
+    }
+
+    /* 6. Release DMA buffers (refuses if hardware is not confirmed idle) */
+    osd_release();
 
     for (i = 0; i < VI_BUF_COUNT; i++)
         if (g_vi_bufs[i] && g_vi_bufs[i] != MAP_FAILED)
@@ -130,8 +164,6 @@ static void close_devices(void)
     for (i = 0; i < VI_TD_BUF_COUNT; i++)
         if (g_vi_td_bufs[i] && g_vi_td_bufs[i] != MAP_FAILED)
             munmap(g_vi_td_bufs[i], g_vi_td_buf_sizes[i]);
-
-    audio_stop();
 
     if (g_venc_virt != MAP_FAILED) munmap(g_venc_virt, ENC_VENC_SIZE);
     if (g_chn0_fd  >= 0) close(g_chn0_fd);
@@ -196,6 +228,8 @@ int main(int argc, char **argv)
      * than per-callsite logging changes. */
     control_start();
 
+    int         server_fd         = -1;
+    int         exit_code         = 0;
     int         no_isp_init       = 0;
     const char *grab_then_exit    = NULL;
     int i;
@@ -208,7 +242,38 @@ int main(int argc, char **argv)
     }
 
     print_build_info();
-    signal(SIGUSR1, sigusr1_handler);
+
+    /*
+     * Configure signal handlers:
+     * - SIGINT & SIGTERM: clean shutdown without SA_RESTART (interrupts slow syscalls like poll)
+     * - SIGUSR1: frame grab with SA_RESTART preserved
+     * - SIGPIPE: ignored to prevent crash on abrupt network client disconnects
+     */
+    struct sigaction sa_term;
+    memset(&sa_term, 0, sizeof(sa_term));
+    sa_term.sa_handler = sigterm_handler;
+    sigemptyset(&sa_term.sa_mask);
+    sa_term.sa_flags   = 0; /* No SA_RESTART */
+    if (sigaction(SIGTERM, &sa_term, NULL) < 0) {
+        perror("sigaction SIGTERM");
+        goto err;
+    }
+    if (sigaction(SIGINT, &sa_term, NULL) < 0) {
+        perror("sigaction SIGINT");
+        goto err;
+    }
+
+    struct sigaction sa_usr1;
+    memset(&sa_usr1, 0, sizeof(sa_usr1));
+    sa_usr1.sa_handler = sigusr1_handler;
+    sigemptyset(&sa_usr1.sa_mask);
+    sa_usr1.sa_flags   = SA_RESTART;
+    if (sigaction(SIGUSR1, &sa_usr1, NULL) < 0) {
+        perror("sigaction SIGUSR1");
+        goto err;
+    }
+
+    signal(SIGPIPE, SIG_IGN);
 
     venc_reset_stale_channel();
 
@@ -279,16 +344,32 @@ int main(int argc, char **argv)
     if (audio_start() < 0)
         printf("[ak_rtsp] audio: init failed, continuing video-only\n");
 
+    /* Initialize hardware OSD (experimental static test, disabled by default).
+     * Non-fatal: streaming continues unaffected if OSD is disabled or fails. */
+    if (osd_init() < 0)
+        printf("[ak_rtsp] OSD: init failed, continuing without OSD\n");
+
     /* Grab-then-exit: DQBUF blocks (O_NONBLOCK temporarily cleared in
      * vi_grab_sub_frame) until the first sub channel frame arrives. */
     if (grab_then_exit) {
         printf("[ak_rtsp] grab-then-exit: waiting for first sub channel frame...\n");
+        fflush(stdout);
         vi_grab_sub_frame(grab_then_exit);
+        printf("[ak_rtsp] grab-then-exit: done, shutting down...\n");
+        fflush(stdout);
+        night_stop();
+#ifdef AEC_CUSTOM
+        aec_custom_stop();
+#else
+        ae_stop();
+#endif
+        control_stop();
+        audio_stop();
         close_devices();
         return 0;
     }
 
-    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0) { perror("socket"); goto err; }
 
     int opt = 1;
@@ -301,15 +382,19 @@ int main(int argc, char **argv)
     server_addr.sin_port        = htons(RTSP_SERVER_PORT);
 
     if (bind(server_fd, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
-        perror("bind"); close(server_fd); goto err;
+        perror("bind");
+        goto err;
     }
     if (listen(server_fd, 5) < 0) {
-        perror("listen"); close(server_fd); goto err;
+        perror("listen");
+        goto err;
     }
 
     printf("[ak_rtsp] Listening on port %d...\n", RTSP_SERVER_PORT);
+    fflush(stdout);
 
-    for (;;) {
+    while (!g_stop_requested) {
+        osd_tick();
         struct pollfd pfd;
         pfd.fd     = server_fd;
         pfd.events = POLLIN;
@@ -325,9 +410,19 @@ int main(int argc, char **argv)
             vi_grab_sub_frame(path);
         }
 
-        int p = poll(&pfd, 1, 0);
-        if (p < 0 && errno != EINTR) { perror("poll"); continue; }
-        if (p <= 0) {
+        /* 50ms poll timeout: allows periodic ring draining & checking g_stop_requested
+         * without burning 100% CPU in an idle poll spinlock. */
+        int p = poll(&pfd, 1, 50);
+        if (g_stop_requested) break;
+
+        if (p < 0) {
+            if (errno == EINTR) continue;
+            perror("poll server_fd");
+            exit_code = 1;
+            break;
+        }
+
+        if (p == 0) {
             drain_venc_ring();
             continue;
         }
@@ -335,13 +430,61 @@ int main(int argc, char **argv)
         struct sockaddr_storage client_addr;
         socklen_t addr_len = sizeof(client_addr);
         int client_fd = accept(server_fd, (struct sockaddr *)&client_addr, &addr_len);
-        if (client_fd < 0) { perror("accept"); continue; }
+        if (client_fd < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            perror("accept");
+            continue;
+        }
+
         handle_client(client_fd, &client_addr, addr_len);
     }
 
-    close(server_fd);
+    printf("[ak_rtsp] Shutdown initiated (signal received: %s)...\n",
+           g_stop_requested ? "yes" : "no");
+    fflush(stdout);
+
+    if (server_fd >= 0) {
+        close(server_fd);
+        server_fd = -1;
+    }
+
+    printf("[ak_rtsp] Stopping night monitor...\n");
+    fflush(stdout);
+    night_stop();
+
+#ifdef AEC_CUSTOM
+    printf("[ak_rtsp] Stopping AEC custom loop...\n");
+    fflush(stdout);
+    aec_custom_stop();
+#else
+    printf("[ak_rtsp] Stopping AE loop...\n");
+    fflush(stdout);
+    ae_stop();
+#endif
+
+    printf("[ak_rtsp] Stopping TCP control server...\n");
+    fflush(stdout);
+    control_stop();
+
+    printf("[ak_rtsp] Stopping audio subsystem...\n");
+    fflush(stdout);
+    audio_stop();
+
+    printf("[ak_rtsp] Closing hardware devices and releasing DMA...\n");
+    fflush(stdout);
+    close_devices();
+
+    printf("[ak_rtsp] Clean shutdown complete (exit code %d).\n", exit_code);
+    fflush(stdout);
+    return exit_code;
 
 err:
+    fprintf(stderr, "[ak_rtsp] Fatal initialization error, cleaning up...\n");
+    fflush(stderr);
+    if (server_fd >= 0) {
+        close(server_fd);
+        server_fd = -1;
+    }
     night_stop();
 #ifdef AEC_CUSTOM
     aec_custom_stop();
@@ -349,6 +492,7 @@ err:
     ae_stop();
 #endif
     control_stop();
+    audio_stop();
     close_devices();
     return 1;
 }
