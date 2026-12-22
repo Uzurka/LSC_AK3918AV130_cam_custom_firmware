@@ -10,6 +10,7 @@
 #include "ak_rtsp.h"
 #include "ak_ioctls.h"
 #include "audio.h"
+#include "ak_time.h"
 
 static int g_audio_fd = -1;
 
@@ -125,16 +126,276 @@ static void audio_configure_playback(void)
  * not merely open/configured. Writes silence; audible output is a non-issue
  * since the speaker path is out of scope for this project. Same
  * retry-cap/backoff discipline as the capture loop. */
+/* ---- Talkback ----------------------------------------------------------- */
+#define TALK_IOC_SOURCES  _IOW('P', 0x10, int)  /* mixer out routing (audio.c's "SET_STATE") */
+#define TALK_IOC_GAIN     _IOW('P', 0x30, int)  /* output gain (audio.c's "SET_PERIODS") */
+#define TALK_IOC_SPEAKER  _IOW('P', 0x81, int)  /* amp enable (drives GPIO 69) */
+
+/* Stream start ioctls, from berobloom's aoplay.c (AK3918AV100 SDK ak_pcm.h).
+ * audio.c never issues RESUME on the playback stream (its "SET_MODE" — see
+ * audio_configure_playback()), so the stream it opens is never actually
+ * started: every write() fails and its silence thread gives up after 5
+ * tries. Talkback therefore starts the stream itself, the aoplay way. */
+struct talk_pars {
+    unsigned int id, rate, channels, sample_bits, period_bytes, periods, reserved;
+};
+#define TALK_IOC_PREPARE  _IOW('P', 0xE0, struct talk_pars)
+#define TALK_IOC_RESUME   _IO('P', 0xE1)
+#define TALK_IOC_GET_PARS _IOR('P', 0xF2, struct talk_pars)
+
+#define TALK_IDLE_SRC     4      /* routing audio_configure_playback() leaves in place */
+#define TALK_IDLE_GAIN    4      /* gain audio_configure_playback() leaves in place */
+#define TALK_RING         16384  /* samples (~2 s @ 8 kHz) */
+#define TALK_PREFILL      480    /* 60 ms of jitter buffer before starting */
+#define TALK_IDLE_MS      1000   /* no data for this long -> amp off */
+
+static pthread_mutex_t g_talk_lock = PTHREAD_MUTEX_INITIALIZER;
+static int16_t  g_talk_ring[TALK_RING];
+static uint32_t g_talk_head, g_talk_tail;           /* head = write, tail = read */
+/* src: ak_pcm.h MIXER_OUT_SEL bits — 4 = DAC, 2 = LINEIN, 1 = MIC. aoplay's
+ * 6 (DAC+LINEIN) also routes the analog input straight to the speaker
+ * (feedback/larsen), so DAC only is the default. */
+static talk_cfg_t g_talk_cfg = { .gain = 5, .channels = 2, .src = 4,
+                                 .period_bytes = 16384, .duplex = 0 };
+
+static int g_mic_gain = 2;   /* value audio_init_capture() sets ("SET_PERIODS(2)") */
+
+int audio_get_mic_gain(void) { return g_mic_gain; }
+
+int audio_set_mic_gain(int gain)
+{
+    if (gain < 0 || gain > 7) return -1;
+    if (g_audio_fd < 0) return -1;
+    int v = gain;
+    /* nr 0x30 = IOC_SET_GAIN in ak_pcm.h; same request code audio_init_capture() uses */
+    if (ioctl(g_audio_fd, AKPCM_IOC_SET_PERIODS, &v) < 0) {
+        printf("[audio] set mic gain %d failed: %s\n", gain, strerror(errno));
+        return -1;
+    }
+    g_mic_gain = gain;
+    printf("[audio] mic gain = %d\n", gain);
+    return 0;
+}
+static volatile int g_talk_active = 0;
+
+void audio_talk_get_cfg(talk_cfg_t *out) { *out = g_talk_cfg; }
+void audio_talk_set_cfg(const talk_cfg_t *in) { g_talk_cfg = *in; }
+int  audio_talk_active(void) { return g_talk_active; }
+
+/* ITU-T G.711 decoders (classic Sun reference implementation). */
+static int16_t alaw2lin(uint8_t a)
+{
+    a ^= 0x55;
+    int t = (a & 0x0f) << 4;
+    int seg = (a & 0x70) >> 4;
+    switch (seg) {
+    case 0:  t += 8; break;
+    case 1:  t += 0x108; break;
+    default: t += 0x108; t <<= seg - 1; break;
+    }
+    return (int16_t)((a & 0x80) ? t : -t);
+}
+
+static int16_t ulaw2lin(uint8_t u)
+{
+    u = (uint8_t)~u;
+    int t = ((u & 0x0f) << 3) + 0x84;
+    t <<= (u & 0x70) >> 4;
+    return (int16_t)((u & 0x80) ? (0x84 - t) : (t - 0x84));
+}
+
+void audio_talk_push_g711(const uint8_t *data, size_t len, int pt)
+{
+    static int warned_pt = -1, warned_full = 0;
+    if (pt != 0 && pt != 8) {
+        if (warned_pt != pt) {
+            printf("[talk] unsupported RTP payload type %d (want 0=PCMU or 8=PCMA)\n", pt);
+            warned_pt = pt;
+        }
+        return;
+    }
+    pthread_mutex_lock(&g_talk_lock);
+    for (size_t i = 0; i < len; i++) {
+        if (g_talk_head - g_talk_tail >= TALK_RING) {
+            if (!warned_full) { printf("[talk] queue full, dropping audio\n"); warned_full = 1; }
+            break;
+        }
+        g_talk_ring[g_talk_head % TALK_RING] = (pt == 8) ? alaw2lin(data[i]) : ulaw2lin(data[i]);
+        g_talk_head++;
+    }
+    pthread_mutex_unlock(&g_talk_lock);
+    if (g_talk_head - g_talk_tail < TALK_RING) warned_full = 0;
+}
+
+static size_t talk_avail(void)
+{
+    pthread_mutex_lock(&g_talk_lock);
+    size_t n = g_talk_head - g_talk_tail;
+    pthread_mutex_unlock(&g_talk_lock);
+    return n;
+}
+
+/* Pops up to n samples; zero-fills the remainder. Returns samples popped. */
+static size_t talk_pop(int16_t *dst, size_t n)
+{
+    pthread_mutex_lock(&g_talk_lock);
+    size_t avail = g_talk_head - g_talk_tail, got = avail < n ? avail : n;
+    for (size_t i = 0; i < got; i++)
+        dst[i] = g_talk_ring[(g_talk_tail + i) % TALK_RING];
+    g_talk_tail += got;
+    pthread_mutex_unlock(&g_talk_lock);
+    for (size_t i = got; i < n; i++) dst[i] = 0;
+    return got;
+}
+
+static void talk_set_state(int on)
+{
+    int fd = g_audio_playback_fd, v;
+    if (on) {
+        v = 1;                  ioctl(fd, TALK_IOC_SPEAKER, &v);
+        v = g_talk_cfg.gain;    if (ioctl(fd, TALK_IOC_GAIN, &v) < 0)    perror("[talk] SET_GAIN");
+        v = g_talk_cfg.src;     if (ioctl(fd, TALK_IOC_SOURCES, &v) < 0) perror("[talk] SET_SOURCES");
+        printf("[talk] speaker ON (gain=%d src=%d ch=%d)\n",
+               g_talk_cfg.gain, g_talk_cfg.src, g_talk_cfg.channels);
+    } else {
+        v = TALK_IDLE_SRC;      ioctl(fd, TALK_IOC_SOURCES, &v);
+        v = TALK_IDLE_GAIN;     ioctl(fd, TALK_IOC_GAIN, &v);
+        v = 0;                  ioctl(fd, TALK_IOC_SPEAKER, &v);
+        printf("[talk] speaker OFF\n");
+    }
+    g_talk_active = on;
+}
+
+/* Talk thread: only active when audio.c's own silence thread is NOT running
+ * (the normal case, see the TALK_IOC_PREPARE comment). Starts the stream
+ * with the aoplay sequence on activation, keeps the DAC fed (silence during
+ * short gaps), and switches the amp off after TALK_IDLE_MS without data. */
+static volatile int g_talk_thread_running = 0;
+static pthread_t    g_talk_tid;
+
+static int talk_start_stream(int fd)
+{
+    struct talk_pars p;
+    memset(&p, 0, sizeof(p));
+    ioctl(fd, TALK_IOC_GET_PARS, &p);
+    p.rate         = 8000;
+    p.channels     = (unsigned)g_talk_cfg.channels;
+    p.sample_bits  = 16;
+    p.period_bytes = (unsigned)g_talk_cfg.period_bytes;
+    p.periods      = 16;
+    p.reserved     = 0;
+
+    int v;
+    v = 1;                if (ioctl(fd, TALK_IOC_SPEAKER, &v) < 0) perror("[talk] SET_SPEAKER");
+    v = g_talk_cfg.gain;  if (ioctl(fd, TALK_IOC_GAIN, &v) < 0)    perror("[talk] SET_GAIN");
+    if (ioctl(fd, TALK_IOC_PREPARE, &p) < 0) {
+        printf("[talk] PREPARE failed: %s\n", strerror(errno));
+        return -1;
+    }
+    v = g_talk_cfg.src;   if (ioctl(fd, TALK_IOC_SOURCES, &v) < 0) perror("[talk] SET_SOURCES");
+    if (ioctl(fd, TALK_IOC_RESUME) < 0) {
+        printf("[talk] RESUME failed: %s\n", strerror(errno));
+        return -1;
+    }
+    printf("[talk] speaker ON, stream started (gain=%d src=%d ch=%d period=%d)\n",
+           g_talk_cfg.gain, g_talk_cfg.src, g_talk_cfg.channels, g_talk_cfg.period_bytes);
+    g_talk_active = 1;
+    return 0;
+}
+
+static void *talk_direct_loop(void *arg)
+{
+    (void)arg;
+    int16_t mono[AUDIO_PERIOD_SAMPLES];
+    int16_t out[AUDIO_PERIOD_SAMPLES * 2];
+    long long last_data_ms = 0;
+
+    while (g_talk_thread_running) {
+        int fd = g_audio_playback_fd;
+        if (g_playback_running || fd < 0) {      /* silence thread owns the device */
+            usleep(100000);
+            continue;
+        }
+
+        size_t avail = talk_avail();
+        if (!g_talk_active) {
+            if (avail < TALK_PREFILL) { usleep(20000); continue; }
+            if (talk_start_stream(fd) < 0) {
+                while (talk_pop(mono, AUDIO_PERIOD_SAMPLES) == AUDIO_PERIOD_SAMPLES)
+                    ;                                   /* drop queued audio */
+                usleep(500000);
+                continue;
+            }
+            last_data_ms = ak_mono_ms();
+        }
+
+        long long now = ak_mono_ms();
+        if (avail > 0) {
+            last_data_ms = now;
+        } else if (now - last_data_ms > TALK_IDLE_MS) {
+            talk_set_state(0);
+            continue;
+        }
+
+        talk_pop(mono, AUDIO_PERIOD_SAMPLES);      /* zero-filled if short */
+        const void *buf = mono;
+        size_t len = sizeof(mono);
+        if (g_talk_cfg.channels == 2) {
+            for (size_t i = 0; i < AUDIO_PERIOD_SAMPLES; i++)
+                out[2 * i] = out[2 * i + 1] = mono[i];
+            buf = out; len = sizeof(out);
+        }
+        ssize_t n = write(fd, buf, len);
+        if (n < 0 && errno != EINTR) {
+            printf("[talk] playback write failed: %s\n", strerror(errno));
+            talk_set_state(0);
+            usleep(500000);
+        }
+    }
+    if (g_talk_active && !g_playback_running) talk_set_state(0);
+    return NULL;
+}
+
 static void *audio_playback_loop(void *arg)
 {
     (void)arg;
 
     int16_t silence[AUDIO_PERIOD_SAMPLES];
     memset(silence, 0, sizeof(silence));
+    int16_t mono[AUDIO_PERIOD_SAMPLES];
+    int16_t out[AUDIO_PERIOD_SAMPLES * 2];
+    long long last_data_ms = 0;
 
     int consecutive_fails = 0;
     while (g_playback_running) {
-        ssize_t n = write(g_audio_playback_fd, silence, sizeof(silence));
+        const void *buf = silence;
+        size_t      len = sizeof(silence);
+
+        size_t avail = talk_avail();
+        if (!g_talk_active && avail >= TALK_PREFILL) {
+            talk_set_state(1);
+            last_data_ms = ak_mono_ms();
+        }
+        if (g_talk_active) {
+            long long now = ak_mono_ms();
+            if (avail > 0) {
+                last_data_ms = now;
+            } else if (now - last_data_ms > TALK_IDLE_MS) {
+                talk_set_state(0);
+            }
+        }
+        if (g_talk_active) {
+            talk_pop(mono, AUDIO_PERIOD_SAMPLES);
+            if (g_talk_cfg.channels == 2) {
+                for (size_t i = 0; i < AUDIO_PERIOD_SAMPLES; i++)
+                    out[2 * i] = out[2 * i + 1] = mono[i];
+                buf = out; len = sizeof(out);
+            } else {
+                buf = mono; len = sizeof(mono);
+            }
+        }
+
+        ssize_t n = write(g_audio_playback_fd, buf, len);
         if (n < 0) {
             if (errno == EINTR) continue;
             perror("[audio] playback write");
@@ -142,6 +403,8 @@ static void *audio_playback_loop(void *arg)
                 fprintf(stderr,
                         "[audio] playback write failed %d times in a row — "
                         "stopping playback stream thread\n", consecutive_fails);
+                printf("[audio] playback stream thread stopped (write: %s); "
+                       "talkback will drive the device itself\n", strerror(errno));
                 g_playback_running = 0;
                 break;
             }
@@ -150,6 +413,7 @@ static void *audio_playback_loop(void *arg)
         }
         consecutive_fails = 0;
     }
+    if (g_talk_active) talk_set_state(0);
     return NULL;
 }
 
@@ -351,11 +615,23 @@ int audio_start(void)
         }
     }
 
+    if (g_audio_playback_fd >= 0) {
+        g_talk_thread_running = 1;
+        if (pthread_create(&g_talk_tid, NULL, talk_direct_loop, NULL) != 0) {
+            perror("[talk] pthread_create");
+            g_talk_thread_running = 0;
+        }
+    }
+
     return 0;
 }
 
 void audio_stop(void)
 {
+    if (g_talk_thread_running) {
+        g_talk_thread_running = 0;
+        pthread_join(g_talk_tid, NULL);
+    }
     g_playback_running = 0;
     if (g_playback_thread_started) {
         pthread_join(g_playback_tid, NULL);
@@ -383,6 +659,10 @@ int audio_get_frame(int16_t *buf, size_t max_samples, size_t *out_samples)
     size_t n = slot->n_samples;
     if (n > max_samples) n = max_samples;
     memcpy(buf, slot->samples, n * sizeof(int16_t));
+    /* Half-duplex: while the speaker is talking the mic would mostly pick up
+     * the speaker itself (echo / feedback towards the viewer) — send silence. */
+    if (g_talk_active && !g_talk_cfg.duplex)
+        memset(buf, 0, n * sizeof(int16_t));
     *out_samples = n;
     g_ring_read++;
     return 1;

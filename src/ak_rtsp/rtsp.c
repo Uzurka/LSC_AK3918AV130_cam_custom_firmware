@@ -57,6 +57,14 @@ typedef struct {
     /* time(NULL) value of the next scheduled RTCP Sender Report — see
      * send_rtcp_reports() below. 0 means "not yet scheduled". */
     time_t next_rtcp_sr_sec;
+
+    /* ONVIF audio backchannel (streamid=2, client -> camera speaker).
+     * Only offered when the client sends
+     * "Require: www.onvif.org/ver20/backchannel" with DESCRIBE (go2rtc does),
+     * so plain players (VLC, ffplay) see the exact same SDP as before. */
+    bool backchannel_offered;
+    int  bc_channel;   /* TCP interleaved RTP channel, -1 if none */
+    int  bc_udp_fd;    /* UDP receive socket, -1 if none */
 } Client;
 
 declImpl(SmolRTSP_Controller, Client);
@@ -75,6 +83,7 @@ static void Client_drop(VSelf) {
         VTABLE(SmolRTSP_RtpTransport, SmolRTSP_Droppable).drop(self->audio_rtp_transport);
     if (self->audio_rtp_udp_fd >= 0) close(self->audio_rtp_udp_fd);
     if (self->audio_rtcp_udp_fd >= 0) close(self->audio_rtcp_udp_fd);
+    if (self->bc_udp_fd >= 0) close(self->bc_udp_fd);
 }
 
 impl(SmolRTSP_Droppable, Client);
@@ -186,6 +195,95 @@ static int setup_audio_transport(Client *self, SmolRTSP_Context *ctx, const Smol
                                 &self->audio_rtp_udp_fd, &self->audio_rtcp_udp_fd);
 }
 
+/* -------------------------------------------------------------------------
+ * Audio backchannel (talkback)
+ * ------------------------------------------------------------------------- */
+#define BACKCHANNEL_REQUIRE  "www.onvif.org/ver20/backchannel"
+/* Media direction advertised for the backchannel track in the SDP, as in the
+ * ONVIF Streaming Specification examples. */
+#define BACKCHANNEL_SDP_DIR  "sendonly"
+
+/* The camera RECEIVES on this track, so unlike setup_rtp_transport() no
+ * RtpTransport is created: TCP just records the interleaved channel the
+ * client will send on; UDP opens a local socket and reports it as
+ * server_port. Does not touch the video/audio transport fields. */
+static int setup_backchannel_transport(Client *self, SmolRTSP_Context *ctx,
+                                       const SmolRTSP_Request *req) {
+    CharSlice99 transport_val;
+    if (!SmolRTSP_HeaderMap_find(&req->header_map, SMOLRTSP_HEADER_TRANSPORT, &transport_val)) {
+        smolrtsp_respond(ctx, SMOLRTSP_STATUS_BAD_REQUEST, "Transport not present");
+        return -1;
+    }
+    SmolRTSP_TransportConfig config;
+    if (smolrtsp_parse_transport(&config, transport_val) == -1) {
+        smolrtsp_respond(ctx, SMOLRTSP_STATUS_BAD_REQUEST, "Malformed Transport");
+        return -1;
+    }
+
+    if (config.lower == SmolRTSP_LowerTransport_TCP) {
+        ifLet(config.interleaved, SmolRTSP_ChannelPair_Some, interleaved) {
+            self->bc_channel = interleaved->rtp_channel;
+            printf("[talk] backchannel: TCP interleaved RTP ch %d\n", self->bc_channel);
+            smolrtsp_header(ctx, SMOLRTSP_HEADER_TRANSPORT,
+                "RTP/AVP/TCP;unicast;interleaved=%d-%d",
+                (int)interleaved->rtp_channel, (int)interleaved->rtcp_channel);
+            return 0;
+        }
+        smolrtsp_respond(ctx, SMOLRTSP_STATUS_BAD_REQUEST, "interleaved not found");
+        return -1;
+    }
+
+    ifLet(config.client_port, SmolRTSP_PortPair_Some, client_port) {
+        if (self->bc_udp_fd >= 0) {               /* repeated SETUP: reuse nothing, no leak */
+            close(self->bc_udp_fd);
+            self->bc_udp_fd = -1;
+        }
+        int fd = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = INADDR_ANY;
+        sa.sin_port = 0;
+        socklen_t sl = sizeof(sa);
+        if (fd < 0 || bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 ||
+            getsockname(fd, (struct sockaddr *)&sa, &sl) < 0) {
+            perror("[talk] backchannel UDP socket");
+            if (fd >= 0) close(fd);
+            smolrtsp_respond_internal_error(ctx);
+            return -1;
+        }
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+        self->bc_udp_fd = fd;
+        uint16_t port = ntohs(sa.sin_port);
+        printf("[talk] backchannel: UDP local port %u\n", port);
+        smolrtsp_header(ctx, SMOLRTSP_HEADER_TRANSPORT,
+            "RTP/AVP/UDP;unicast;client_port=%u-%u;server_port=%u-%u",
+            client_port->rtp_port, client_port->rtcp_port, port, port + 1);
+        return 0;
+    }
+    smolrtsp_respond(ctx, SMOLRTSP_STATUS_BAD_REQUEST, "client_port not found");
+    return -1;
+}
+
+/* Strips the RTP header (RFC 3550: CSRCs, extension, padding) and queues the
+ * G.711 payload for the speaker. */
+static void handle_backchannel_rtp(const uint8_t *pkt, size_t len) {
+    if (len < 12 || (pkt[0] >> 6) != 2) return;
+    size_t hdr = 12 + 4u * (pkt[0] & 0x0f);
+    if (pkt[0] & 0x10) {                       /* header extension */
+        if (len < hdr + 4) return;
+        hdr += 4 + 4u * (((size_t)pkt[hdr + 2] << 8) | pkt[hdr + 3]);
+    }
+    if (len <= hdr) return;
+    size_t payload_len = len - hdr;
+    if (pkt[0] & 0x20) {                       /* padding */
+        uint8_t pad = pkt[len - 1];
+        if (pad >= payload_len) return;
+        payload_len -= pad;
+    }
+    audio_talk_push_g711(pkt + hdr, payload_len, pkt[1] & 0x7f);
+}
+
 static void Client_options(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request *req) {
     VSELF(Client);
     (void)self; (void)req;
@@ -195,8 +293,12 @@ static void Client_options(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request 
 
 static void Client_describe(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request *req) {
     VSELF(Client);
-    (void)self; (void)req;
-    char sdp_buf[768];
+    char sdp_buf[1024];
+
+    CharSlice99 require_val;
+    self->backchannel_offered =
+        SmolRTSP_HeaderMap_find(&req->header_map, CharSlice99_from_str("Require"), &require_val) &&
+        strstr(CharSlice99_alloca_c_str(require_val), BACKCHANNEL_REQUIRE) != NULL;
     /* Audio track uses payload type 97 with L16 (linear PCM): anyka_ipc's own
      * capture stream is raw 8kHz/mono/16-bit, not G.711, so RFC 3551 L16
      * needs no fmtp at all. PT 97 (dynamic) matches the convention anyka_ipc's
@@ -219,6 +321,18 @@ static void Client_describe(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request
         (unsigned long long)ak_real_sec(), (unsigned long long)ak_real_sec(),
         AUDIO_SAMPLE_RATE, AUDIO_CHANNELS);
 
+    if (self->backchannel_offered) {
+        size_t used = strlen(sdp_buf);
+        snprintf(sdp_buf + used, sizeof(sdp_buf) - used,
+            "m=audio 0 RTP/AVP 8 0\r\n"
+            "c=IN IP4 0.0.0.0\r\n"
+            "a=rtpmap:8 PCMA/8000\r\n"
+            "a=rtpmap:0 PCMU/8000\r\n"
+            "a=control:streamid=2\r\n"
+            "a=" BACKCHANNEL_SDP_DIR "\r\n");
+        printf("[talk] backchannel offered in SDP\n");
+    }
+
     smolrtsp_header(ctx, SMOLRTSP_HEADER_CONTENT_TYPE, "application/sdp");
     smolrtsp_body(ctx, CharSlice99_from_str(sdp_buf));
     smolrtsp_respond_ok(ctx);
@@ -232,8 +346,15 @@ static void Client_setup(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request *r
      * (clients build the SETUP URI as <base>/<control-value>). */
     const char *uri = CharSlice99_alloca_c_str(req->start_line.uri);
     bool is_audio = strstr(uri, "streamid=1") != NULL;
+    bool is_backchannel = strstr(uri, "streamid=2") != NULL;
 
-    if (is_audio) {
+    if (is_backchannel) {
+        if (!self->backchannel_offered) {
+            smolrtsp_respond(ctx, SMOLRTSP_STATUS_NOT_FOUND, "No backchannel");
+            return;
+        }
+        if (setup_backchannel_transport(self, ctx, req) < 0) return;
+    } else if (is_audio) {
         if (setup_audio_transport(self, ctx, req) < 0) return;
     } else {
         if (setup_video_transport(self, ctx, req) < 0) return;
@@ -563,6 +684,8 @@ void handle_client(int client_fd, struct sockaddr_storage *client_addr,
     client.rtcp_udp_fd = -1;
     client.audio_rtp_udp_fd = -1;
     client.audio_rtcp_udp_fd = -1;
+    client.bc_channel = -1;
+    client.bc_udp_fd = -1;
 
     SmolRTSP_Controller controller = DYN(Client, SmolRTSP_Controller, &client);
     SmolRTSP_Writer writer = smolrtsp_fd_writer(&client_fd);
@@ -573,10 +696,14 @@ void handle_client(int client_fd, struct sockaddr_storage *client_addr,
     printf("[ak_rtsp] Client connected\n");
 
     while (client_fd >= 0) {
-        struct pollfd pfd;
-        pfd.fd = client_fd;
-        pfd.events = POLLIN;
-        int poll_ret = poll(&pfd, 1, client.is_playing ? 0 : 5000);
+        struct pollfd pfds[2];
+        pfds[0].fd = client_fd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        pfds[1].fd = client.bc_udp_fd;          /* -1 is ignored by poll() */
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+        int poll_ret = poll(pfds, 2, client.is_playing ? 0 : 5000);
 
         if (poll_ret < 0) {
             if (errno == EINTR) continue;
@@ -584,7 +711,14 @@ void handle_client(int client_fd, struct sockaddr_storage *client_addr,
             break;
         }
 
-        if (poll_ret > 0) {
+        if (poll_ret > 0 && (pfds[1].revents & POLLIN)) {
+            uint8_t pkt[2048];
+            ssize_t m;
+            while ((m = recv(client.bc_udp_fd, pkt, sizeof(pkt), 0)) > 0)
+                handle_backchannel_rtp(pkt, (size_t)m);
+        }
+
+        if (poll_ret > 0 && (pfds[0].revents & (POLLIN | POLLERR | POLLHUP))) {
             ssize_t n = recv(client_fd, buf + buf_len, sizeof(buf) - buf_len - 1, 0);
             if (n < 0) {
                 if (errno != EAGAIN && errno != EWOULDBLOCK) {
@@ -597,38 +731,53 @@ void handle_client(int client_fd, struct sockaddr_storage *client_addr,
                 buf_len += n;
                 buf[buf_len] = '\0';
 
-                SmolRTSP_Request req = SmolRTSP_Request_uninit();
-                CharSlice99 input = CharSlice99_new(buf, buf_len);
-                SmolRTSP_ParseResult res = SmolRTSP_Request_parse(&req, input);
+                /* RTSP-interleaved binary frames ('$' ch len16 data): the
+                 * backchannel audio, plus RTCP receiver reports clients send
+                 * on TCP. Consume them before handing text to the RTSP
+                 * parser (which used to choke on them and drop the buffer). */
+                while (buf_len >= 4 && buf[0] == '$') {
+                    size_t flen = ((size_t)(uint8_t)buf[2] << 8) | (uint8_t)buf[3];
+                    if (buf_len < 4 + flen) break;            /* wait for the rest */
+                    if ((int)(uint8_t)buf[1] == client.bc_channel)
+                        handle_backchannel_rtp((const uint8_t *)buf + 4, flen);
+                    memmove(buf, buf + 4 + flen, buf_len - 4 - flen);
+                    buf_len -= 4 + flen;
+                    buf[buf_len] = '\0';
+                }
+                if (buf_len > 0 && buf[0] != '$') {
+                    SmolRTSP_Request req = SmolRTSP_Request_uninit();
+                    CharSlice99 input = CharSlice99_new(buf, buf_len);
+                    SmolRTSP_ParseResult res = SmolRTSP_Request_parse(&req, input);
 
-                bool should_consume = false;
-                size_t bytes_to_consume = 0;
+                    bool should_consume = false;
+                    size_t bytes_to_consume = 0;
 
-                match(res) {
-                    of(SmolRTSP_ParseResult_Success, status) {
-                        match(*status) {
-                            of(SmolRTSP_ParseStatus_Complete, offset) {
-                                should_consume = true;
-                                bytes_to_consume = *offset;
+                    match(res) {
+                        of(SmolRTSP_ParseResult_Success, status) {
+                            match(*status) {
+                                of(SmolRTSP_ParseStatus_Complete, offset) {
+                                    should_consume = true;
+                                    bytes_to_consume = *offset;
+                                }
+                                otherwise {}
                             }
-                            otherwise {}
+                        }
+                        of(SmolRTSP_ParseResult_Failure, err) {
+                            (void)err;
+                            printf("[ak_rtsp] Request parse failed (%zu bytes buffered)\n",
+                                   buf_len);
+                            buf_len = 0;
                         }
                     }
-                    of(SmolRTSP_ParseResult_Failure, err) {
-                        (void)err;
-                        printf("[ak_rtsp] Request parse failed (%zu bytes buffered)\n",
-                               buf_len);
-                        buf_len = 0;
-                    }
-                }
 
-                if (should_consume) {
-                    smolrtsp_dispatch(writer, controller, &req);
-                    if (bytes_to_consume < buf_len) {
-                        memmove(buf, buf + bytes_to_consume, buf_len - bytes_to_consume);
-                        buf_len -= bytes_to_consume;
-                    } else {
-                        buf_len = 0;
+                    if (should_consume) {
+                        smolrtsp_dispatch(writer, controller, &req);
+                        if (bytes_to_consume < buf_len) {
+                            memmove(buf, buf + bytes_to_consume, buf_len - bytes_to_consume);
+                            buf_len -= bytes_to_consume;
+                        } else {
+                            buf_len = 0;
+                        }
                     }
                 }
             }

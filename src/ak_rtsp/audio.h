@@ -43,3 +43,36 @@ void audio_stop(void);
  * Returns 1 if a frame was copied, 0 if none is available yet, -1 if audio
  * isn't running. */
 int audio_get_frame(int16_t *buf, size_t max_samples, size_t *out_samples);
+
+/* ---- Talkback (speaker output) -------------------------------------------
+ * The playback fd that audio.c already keeps streaming (silence) for the
+ * capture path's benefit is reused for the speaker: received audio is queued
+ * here and written in place of the silence. When audio arrives, the mixer is
+ * routed to the DAC and the amp is enabled (sequence from berobloom's
+ * aoplay.c, validated on this board: SET_SPEAKER 1, SET_GAIN, mixer source 6
+ * = DAC+LINEIN — plain DAC=4 is silent); after TALK_IDLE_MS without data the
+ * stream returns to its idle routing and the amp is switched off. */
+typedef struct {
+    int gain;       /* 0..5, driver output gain while talking (default 5) */
+    int channels;   /* 1 or 2: sample layout the playback stream expects (default 2) */
+    int src;        /* mixer routing while talking (default 6 = DAC+LINEIN) */
+    int period_bytes; /* PREPARE period size when talk drives the device itself
+                       * (default 16384, aoplay's validated value; smaller = less
+                       * latency but untested on hardware) */
+    int duplex;     /* 0 = half-duplex: mic stream muted while the speaker is
+                     * active (no echo of your own voice, default);
+                     * 1 = full duplex */
+} talk_cfg_t;
+
+void audio_talk_get_cfg(talk_cfg_t *out);
+void audio_talk_set_cfg(const talk_cfg_t *in);   /* applied at next activation */
+int  audio_talk_active(void);
+
+/* Queue G.711 payload (RTP payload type 0 = PCMU, 8 = PCMA, 8 kHz mono).
+ * Thread-safe, non-blocking; drops data if the queue is full. */
+void audio_talk_push_g711(const uint8_t *data, size_t len, int payload_type);
+
+/* Microphone (capture) gain, 0..7 (ak_pcm.h MIC_GAIN_MAX). audio.c's init
+ * sequence sets 2, which is quiet; applied immediately on the capture fd. */
+int  audio_get_mic_gain(void);
+int  audio_set_mic_gain(int gain);

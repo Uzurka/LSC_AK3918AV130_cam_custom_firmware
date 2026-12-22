@@ -25,12 +25,16 @@ struct ak_timespec32 { int32_t tv_sec; int32_t tv_nsec; };
 
 static inline int ak_clock_get(clockid_t clk, uint32_t *sec, uint32_t *nsec)
 {
+#if defined(__arm__) && !defined(__aarch64__)
+    /* Syscall number 263 is only clock_gettime on 32-bit ARM EABI: never
+     * issue it on another architecture (e.g. a host test build). */
     struct ak_timespec32 t = { 0, 0 };
     if (syscall(AK_NR_CLOCK_GETTIME32, clk, &t) == 0) {
         *sec  = (uint32_t)t.tv_sec;
         *nsec = (uint32_t)t.tv_nsec;
         return 0;
     }
+#endif
     struct timespec ts = { 0, 0 };
     if (clock_gettime(clk, &ts) != 0) return -1;
     *sec  = (uint32_t)ts.tv_sec;
