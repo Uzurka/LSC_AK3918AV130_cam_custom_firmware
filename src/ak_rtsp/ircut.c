@@ -18,6 +18,15 @@
 #define IRCUT_GPIO_B_EN     66
 #define IR_LED_GPIO         70
 
+/* On this board GPIO 70 is claimed by a leds-gpio device-tree node, so
+ * exporting it through /sys/class/gpio fails with EBUSY and every write to
+ * gpio70/value silently goes nowhere (IR illuminator never lights). The LED
+ * is driven through the LED class device instead. The raw-GPIO path is kept
+ * as a fallback for boards where the node does not exist. */
+#define IR_LED_PATH         "/sys/class/leds/irled/brightness"
+
+static int g_irled_sysfs = 0;   /* 1 = use IR_LED_PATH, 0 = raw GPIO 70 */
+
 #define IRCUT_A_DAY         0   /* ircut_a_day_level */
 #define IRCUT_B_DAY         1   /* ircut_b_en_day_level */
 #define IRCUT_A_NIGHT       1   /* ircut_a_night_level */
@@ -108,9 +117,17 @@ int ircut_init(void)
     gpio_export(IRCUT_GPIO_B_EN);
     gpio_direction_out(IRCUT_GPIO_B_EN, IRCUT_B_DAY); /* high */
 
-    /* Export IR LED GPIO, start off. */
-    gpio_export(IR_LED_GPIO);
-    gpio_direction_out(IR_LED_GPIO, 0);
+    /* IR LED: prefer the leds-gpio node, fall back to raw GPIO 70. Start off. */
+    if (access(IR_LED_PATH, W_OK) == 0) {
+        g_irled_sysfs = 1;
+        gpio_write_file(IR_LED_PATH, "0");
+        printf("[ak_rtsp] ircut: IR LED via %s\n", IR_LED_PATH);
+    } else {
+        g_irled_sysfs = 0;
+        gpio_export(IR_LED_GPIO);
+        gpio_direction_out(IR_LED_GPIO, 0);
+        printf("[ak_rtsp] ircut: IR LED via GPIO %d\n", IR_LED_GPIO);
+    }
 
     usleep(100000);  /* 100ms settling before any pulse */
 
@@ -135,7 +152,10 @@ int ircut_init(void)
 void ircut_switch(int night)
 {
     ircut_set_state(night);
-    gpio_set(IR_LED_GPIO, night ? 1 : 0);
+    if (g_irled_sysfs)
+        gpio_write_file(IR_LED_PATH, night ? "1" : "0");
+    else
+        gpio_set(IR_LED_GPIO, night ? 1 : 0);
     printf("[ak_rtsp] ircut: switched to %s mode (IR LED %s)\n",
            night ? "NIGHT" : "DAY", night ? "on" : "off");
 }
