@@ -51,7 +51,7 @@
 #define DAY_TRIGGER_HW_EXP      800  /* night, hw_exp below this -> switch to day */
 
 #define CONFIRM_SAMPLES    10        /* matches stock's ps_soft_day/night_check_frame_num */
-#define LOCK_MS         60000        /* matches stock's ps_soft_auto_lock_time_ms */
+#define LOCK_MS         5000         /* anti-flap lock after a switch (5 s) */
 #define POLL_US        100000        /* 100ms, matches stock's ht_night_mode_auto_th cadence */
 
 static volatile int g_night_running;
