@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <stdint.h>
 #include <time.h>
 #include <sys/socket.h>
@@ -24,6 +25,198 @@
 #include "rtsp.h"
 #include "ak_time.h"
 
+
+/* H.264 parameter-set cache for the single VENC channel. */
+#define AK_H264_PS_CAP 1024
+#define AK_H264_B64_CAP (((AK_H264_PS_CAP + 2) / 3) * 4 + 1)
+
+static uint8_t h264_sps[AK_H264_PS_CAP];
+static uint8_t h264_pps[AK_H264_PS_CAP];
+static size_t h264_sps_len;
+static size_t h264_pps_len;
+
+static bool h264_have_params(void)
+{
+    return h264_sps_len >= 4 && h264_pps_len >= 2;
+}
+
+/* Validate the VENC address against the actual userspace mapping.
+ * The driver returns an address in the same address domain as g_venc_phys.
+ * Never read beyond ENC_VENC_SIZE, including for a wrapped frame.
+ */
+static uint8_t *h264_frame_data(const struct venc_stream_req *req,
+                                int max_len)
+{
+    if (!g_venc_virt || g_venc_virt == MAP_FAILED ||
+        req->len <= 0 || req->len > max_len)
+        return NULL;
+
+    uint32_t addr = (uint32_t)req->frame_offset;
+
+    if (addr < g_venc_phys)
+        return NULL;
+
+    size_t off = (size_t)(addr - g_venc_phys);
+    size_t cap = (size_t)ENC_VENC_SIZE;
+
+    if (off >= cap || (size_t)req->len > cap - off)
+        return NULL;
+
+    return (uint8_t *)g_venc_virt + off;
+}
+
+/* Return the offset and size of the next Annex-B start code. */
+static size_t h264_find_start(const uint8_t *data, size_t len,
+                              size_t pos, size_t *sc)
+{
+    for (size_t i = pos; i + 2 < len; i++) {
+        if (data[i] || data[i + 1])
+            continue;
+
+        if (i + 3 < len && data[i + 2] == 0 &&
+            data[i + 3] == 1) {
+            *sc = 4;
+            return i;
+        }
+
+        if (data[i + 2] == 1) {
+            *sc = 3;
+            return i;
+        }
+    }
+
+    *sc = 0;
+    return len;
+}
+
+/* Iterate non-empty NAL units without their Annex-B start codes. */
+static bool h264_next(uint8_t *data, size_t len, size_t *cursor,
+                      uint8_t **nal, size_t *nal_len)
+{
+    while (*cursor < len) {
+        size_t sc, next_sc;
+        size_t start = h264_find_start(data, len, *cursor, &sc);
+
+        if (start == len) {
+            *cursor = len;
+            return false;
+        }
+
+        size_t begin = start + sc;
+        size_t end = h264_find_start(data, len, begin, &next_sc);
+
+        *cursor = end;
+
+        if (end > begin) {
+            *nal = data + begin;
+            *nal_len = end - begin;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static void h264_store_param(uint8_t *dst, size_t *dst_len,
+                             const uint8_t *nal, size_t len,
+                             const char *name)
+{
+    if (len > AK_H264_PS_CAP ||
+        len < (name[0] == 'S' ? 4U : 2U)) {
+        *dst_len = 0;
+        fprintf(stderr, "[ak_h264] Invalid %s size: %zu\n", name, len);
+        return;
+    }
+
+    if (*dst_len != len || memcmp(dst, nal, len) != 0) {
+        memcpy(dst, nal, len);
+        *dst_len = len;
+        printf("[ak_h264] Cached %s: %zu bytes\n", name, len);
+        fflush(stdout);
+    }
+}
+
+struct h264_au_info {
+    bool idr;
+    bool sps_before_idr;
+    bool pps_before_idr;
+};
+
+static struct h264_au_info h264_scan(uint8_t *data, size_t len)
+{
+    struct h264_au_info info = {0};
+    uint8_t *nal;
+    size_t nal_len, cursor = 0;
+
+    while (h264_next(data, len, &cursor, &nal, &nal_len)) {
+        unsigned type = nal[0] & 0x1f;
+
+        if (type == 7) {
+            h264_store_param(h264_sps, &h264_sps_len,
+                             nal, nal_len, "SPS");
+            if (!info.idr)
+                info.sps_before_idr = true;
+        } else if (type == 8) {
+            h264_store_param(h264_pps, &h264_pps_len,
+                             nal, nal_len, "PPS");
+            if (!info.idr)
+                info.pps_before_idr = true;
+        } else if (type == 5) {
+            info.idr = true;
+        }
+    }
+
+    return info;
+}
+
+static void h264_base64(const uint8_t *src, size_t len, char *out)
+{
+    static const char alphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    size_t j = 0;
+
+    for (size_t i = 0; i < len; i += 3) {
+        size_t remaining = len - i;
+
+        uint32_t v = (uint32_t)src[i] << 16;
+        if (remaining > 1)
+            v |= (uint32_t)src[i + 1] << 8;
+        if (remaining > 2)
+            v |= src[i + 2];
+
+        out[j++] = alphabet[(v >> 18) & 63];
+        out[j++] = alphabet[(v >> 12) & 63];
+        out[j++] = remaining > 1 ? alphabet[(v >> 6) & 63] : '=';
+        out[j++] = remaining > 2 ? alphabet[v & 63] : '=';
+    }
+
+    out[j] = '\0';
+}
+
+static void h264_make_fmtp(char *out, size_t cap)
+{
+    if (!h264_have_params()) {
+        snprintf(out, cap, "packetization-mode=1");
+        return;
+    }
+
+    char sps64[AK_H264_B64_CAP];
+    char pps64[AK_H264_B64_CAP];
+
+    h264_base64(h264_sps, h264_sps_len, sps64);
+    h264_base64(h264_pps, h264_pps_len, pps64);
+
+    snprintf(out, cap,
+             "packetization-mode=1;"
+             "profile-level-id=%02x%02x%02x;"
+             "sprop-parameter-sets=%s,%s",
+             (unsigned)h264_sps[1],
+             (unsigned)h264_sps[2],
+             (unsigned)h264_sps[3],
+             sps64, pps64);
+}
+
 /* -------------------------------------------------------------------------
  * Client connection context conforming to SmolRTSP_Controller interface
  * ------------------------------------------------------------------------- */
@@ -34,6 +227,7 @@ typedef struct {
 
     uint64_t session_id;
     bool is_playing;
+    bool h264_started;
 
     bool is_tcp;
     uint8_t rtp_channel;
@@ -294,7 +488,27 @@ static void Client_options(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request 
 
 static void Client_describe(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request *req) {
     VSELF(Client);
-    char sdp_buf[1024];
+    char sdp_buf[4096];
+    char h264_fmtp[2 * AK_H264_B64_CAP + 128];
+
+    /* Obtain real parameter sets before DESCRIBE when possible.
+     * Bounded wait for a fresh encoder access unit.
+     */
+    if (!self->is_playing && !h264_have_params()) {
+        for (unsigned attempt = 0;
+             attempt < 160 && !g_stop_requested;
+             attempt++) {
+            drain_venc_ring();
+            if (h264_have_params())
+                break;
+            usleep(20000);
+        }
+    }
+
+    h264_make_fmtp(h264_fmtp, sizeof(h264_fmtp));
+
+    if (!h264_have_params())
+        fprintf(stderr, "[ak_h264] SDP sent without cached SPS/PPS\n");
 
     CharSlice99 require_val;
     self->backchannel_offered =
@@ -313,14 +527,14 @@ static void Client_describe(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request
         "m=video 0 RTP/AVP 96\r\n"
         "c=IN IP4 0.0.0.0\r\n"
         "a=rtpmap:96 H264/90000\r\n"
-        "a=fmtp:96 packetization-mode=1\r\n"
+        "a=fmtp:96 %s\r\n"
         "a=control:streamid=0\r\n"
         "m=audio 0 RTP/AVP 97\r\n"
         "c=IN IP4 0.0.0.0\r\n"
         "a=rtpmap:97 L16/%d/%d\r\n"
         "a=control:streamid=1\r\n",
         (unsigned long long)ak_real_sec(), (unsigned long long)ak_real_sec(),
-        AUDIO_SAMPLE_RATE, AUDIO_CHANNELS);
+        h264_fmtp, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS);
 
     if (self->backchannel_offered) {
         size_t used = strlen(sdp_buf);
@@ -371,6 +585,8 @@ static void Client_setup(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request *r
 static void Client_play(VSelf, SmolRTSP_Context *ctx, const SmolRTSP_Request *req) {
     VSELF(Client);
     (void)req;
+    if (!self->is_playing)
+        self->h264_started = false;
     self->is_playing = true;
     smolrtsp_header(ctx, SMOLRTSP_HEADER_RANGE, "npt=now-");
     smolrtsp_respond_ok(ctx);
@@ -409,58 +625,76 @@ static void Client_after(VSelf, ssize_t ret, SmolRTSP_Context *ctx,
 
 impl(SmolRTSP_Controller, Client);
 
-/* -------------------------------------------------------------------------
- * H.264 frame packetization
- *
- * Walks Annex-B start codes, wraps each NALU in SmolRTSP_NalUnit, sets the
- * marker bit on the last VCL NALU of each access unit, and hands it to
- * SmolRTSP_NalTransport_send_packet for FU-A fragmentation if needed.
- * Timestamps: VENC gives milliseconds → multiply by 90 for 90 kHz RTP clock.
- * ------------------------------------------------------------------------- */
-static void send_frame_nalus(Client *client, uint8_t *data, size_t len,
-                              uint32_t timestamp)
+
+/* H.264 RTP packetization: only the last NAL of an access unit
+ * carries the RTP marker. SmolRTSP handles FU-A fragmentation.
+ */
+static void h264_send_nal(Client *client, uint8_t *nal, size_t len,
+                          uint32_t timestamp, bool marker)
 {
-    size_t i = 0;
-    while (i + 3 < len) {
-        size_t start_code_len = 0;
-        if (data[i] == 0x00 && data[i+1] == 0x00 &&
-            data[i+2] == 0x00 && data[i+3] == 0x01)
-            start_code_len = 4;
-        else if (data[i] == 0x00 && data[i+1] == 0x00 && data[i+2] == 0x01)
-            start_code_len = 3;
+    if (!len)
+        return;
 
-        if (start_code_len > 0) {
-            size_t nalu_start = i + start_code_len;
-            size_t next_nalu_start = len;
-            size_t j = nalu_start;
-            while (j + 2 < len) {
-                if (data[j] == 0x00 && data[j+1] == 0x00 && data[j+2] == 0x01) {
-                    next_nalu_start = (j > 0 && data[j-1] == 0x00) ? j - 1 : j;
-                    break;
-                }
-                j++;
-            }
+    SmolRTSP_H264NalHeader hdr =
+        SmolRTSP_H264NalHeader_parse(nal[0]);
 
-            size_t nalu_len = next_nalu_start - nalu_start;
-            if (nalu_len > 0) {
-                uint8_t nalu_type = data[nalu_start] & 0x1F;
-                SmolRTSP_H264NalHeader h264_hdr =
-                    SmolRTSP_H264NalHeader_parse(data[nalu_start]);
-                SmolRTSP_NalUnit nalu = {
-                    .header  = SmolRTSP_NalHeader_H264(h264_hdr),
-                    .payload = U8Slice99_new(data + nalu_start + 1, nalu_len - 1),
-                };
-                bool is_vcl = (nalu_type >= 1 && nalu_type <= 5);
-                if (SmolRTSP_NalTransport_send_packet(
-                        client->nal_transport,
-                        SmolRTSP_RtpTimestamp_Raw(timestamp),
-                        is_vcl, nalu) == -1)
-                    perror("send RTP/NAL");
-            }
-            i = next_nalu_start;
-        } else {
-            i++;
+    SmolRTSP_NalUnit unit = {
+        .header = SmolRTSP_NalHeader_H264(hdr),
+        .payload = U8Slice99_new(nal + 1, len - 1),
+    };
+
+    if (SmolRTSP_NalTransport_send_packet(
+            client->nal_transport,
+            SmolRTSP_RtpTimestamp_Raw(timestamp),
+            marker, unit) == -1)
+        perror("send RTP/NAL");
+}
+
+static void send_frame_nalus(Client *client, uint8_t *data, size_t len,
+                             uint32_t timestamp)
+{
+    struct h264_au_info info = h264_scan(data, len);
+
+    if (!client->h264_started) {
+        if (!info.idr || !h264_have_params())
+            return;
+
+        client->h264_started = true;
+        printf("[ak_h264] Client starting on IDR with SPS/PPS\n");
+        fflush(stdout);
+    }
+
+    bool inject = info.idr && h264_have_params() &&
+                  (!info.sps_before_idr || !info.pps_before_idr);
+
+    size_t cursor = 0, nal_len, next_len;
+    uint8_t *nal, *next;
+
+    if (!h264_next(data, len, &cursor, &nal, &nal_len))
+        return;
+
+    for (;;) {
+        bool more = h264_next(data, len, &cursor, &next, &next_len);
+        unsigned type = nal[0] & 0x1f;
+
+        /* Keep an optional AUD first, then insert parameter sets
+         * before the remaining access-unit NALs.
+         */
+        if (inject && type != 9) {
+            h264_send_nal(client, h264_sps, h264_sps_len,
+                          timestamp, false);
+            h264_send_nal(client, h264_pps, h264_pps_len,
+                          timestamp, false);
+            inject = false;
         }
+
+        h264_send_nal(client, nal, nal_len, timestamp, !more);
+
+        if (!more)
+            break;
+
+        nal = next;
+        nal_len = next_len;
     }
 }
 
@@ -474,8 +708,17 @@ void drain_venc_ring(void)
     req.chn_id = 0;
     req.len    = venc_max_frame_size(ENC_WIDTH, ENC_HEIGHT);
 
-    if (ioctl(g_chn0_fd, VENC_IOCTL_GET_STREAM, &req) == 0)
+    int max_len = req.len;
+
+    if (ioctl(g_chn0_fd, VENC_IOCTL_GET_STREAM, &req) == 0) {
+        uint8_t *data = h264_frame_data(&req, max_len);
+
+        /* Copy SPS/PPS while the encoder still owns this frame. */
+        if (data)
+            h264_scan(data, (size_t)req.len);
+
         ioctl(g_chn0_fd, VENC_IOCTL_RELEASE_STREAM, &req);
+    }
 }
 
 static int send_video_frame(Client *client)
@@ -498,7 +741,16 @@ static int send_video_frame(Client *client)
         return -1;
     }
 
-    void *data = (char *)g_venc_virt + (req.frame_offset - g_venc_phys);
+    uint8_t *data = h264_frame_data(&req, max_len);
+
+    if (!data) {
+        fprintf(stderr,
+                "[ak_h264] Invalid VENC frame address=0x%08x len=%d\n",
+                (unsigned)(uint32_t)req.frame_offset, req.len);
+        if (ioctl(g_chn0_fd, VENC_IOCTL_RELEASE_STREAM, &req) < 0)
+            perror("VENC_IOCTL_RELEASE_STREAM");
+        return -1;
+    }
     uint64_t ms_ts = (uint64_t)req.ts_hi << 32 | (uint64_t)(uint32_t)req.ts_lo;
     uint32_t rtp_ts = (uint32_t)(ms_ts * 90);
 
