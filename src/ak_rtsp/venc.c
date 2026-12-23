@@ -229,9 +229,9 @@ int venc_create_encoder(void)
     req.enc.goplen           = ENC_GOP;
     req.enc.max_fps          = 0;    /* stock sends 0 for both channels (isp_hook_n.log) */
     req.enc.enc_level        = 40;   /* H.264 Level 4.0 */
-    req.enc.qp_or_kbps       = 28;   /* VBR+: minqp (stock isp_hook_n.log capture) */
-    req.enc.qp2              = 43;   /* VBR+: maxqp */
-    req.enc.max_kbps_vbrp    = 1536; /* VBR+: max_kbps */
+    req.enc.qp_or_kbps       = 24;   /* VBR+: minqp (custom quality setting) */
+    req.enc.qp2              = 38;   /* VBR+: maxqp */
+    req.enc.max_kbps_vbrp    = 2048; /* VBR+: max_kbps */
     req.enc.initqp_vbrp      = 99;   /* VBR+: initqp — the "99" belongs here, not qp_or_kbps */
     req.smart.smart_mode     = 0;
     req.smart.smart_goplen   = 100;
@@ -281,8 +281,8 @@ int venc_create_encoder(void)
      * failed twice for this struct. Reverted to hardware-confirmed-safe. */
     req.rc_flag              = 1;
     req.rc.cub_size          = 0;
-    req.rc.minqp             = 28;
-    req.rc.maxqp             = 43;
+    req.rc.minqp             = 24;
+    req.rc.maxqp             = 38;
     req.rc.srd_threshold     = 128;
     req.rc.flag              = 1;   /* bEnableMMA = TRUE */
     req.rc.flag2             = 40;  /* MVVRange_factor = 40 */
