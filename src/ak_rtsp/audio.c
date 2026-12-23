@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -273,6 +274,218 @@ static void talk_set_state(int on)
 static volatile int g_talk_thread_running = 0;
 static pthread_t    g_talk_tid;
 
+
+/* Experimental playback reference probe. Disabled by default. */
+#define LOOPBACK_IOC_PREPARE   0x401c50e0UL
+#define LOOPBACK_IOC_TIMESTAMP 0x800850e6UL
+#define LOOPBACK_IOC_RESET     0x000050e3UL
+
+#define LOOPBACK_PERIOD_BYTES 512
+#define LOOPBACK_MONO_BYTES   256
+
+static pthread_t g_loopback_probe_tid;
+static int g_loopback_probe_started = 0;
+static int g_loopback_probe_attempted = 0;
+
+static void *loopback_probe_worker(void *arg)
+{
+    (void)arg;
+
+    int16_t samples[LOOPBACK_MONO_BYTES / 2];
+    unsigned frames = 0, count = 0, zeros = 0;
+    unsigned peak = 0, empty = 0, failures = 0;
+    unsigned gaps = 0, backwards = 0;
+    uint64_t last_ts = 0;
+    uint64_t min_dt = UINT64_MAX, max_dt = 0;
+    int timestamps = 1;
+    long long last_log = ak_mono_ms();
+
+    /* Only allow cancellation around blocking operations. */
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+
+    for (;;) {
+        pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+        ssize_t n = read(g_audio_loopback_fd,
+                         samples, sizeof(samples));
+        int err = errno;
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+
+        int wait = 0;
+
+        if (n < 0 && err != EAGAIN && err != EINTR) {
+            fprintf(stderr, "[loopback] read error: %s\n",
+                    strerror(err));
+
+            if (++failures >= 5)
+                break;
+
+            wait = 1;
+        } else if (n <= 0) {
+            empty++;
+            wait = 1;
+        } else if (n > (ssize_t)sizeof(samples) || n % 2) {
+            fprintf(stderr, "[loopback] invalid read size: %zd\n", n);
+            break;
+        } else {
+            failures = 0;
+            frames++;
+
+            for (size_t i = 0; i < (size_t)n / 2; i++) {
+                int v = samples[i];
+                unsigned a = v < 0 ? (unsigned)-v : (unsigned)v;
+
+                if (a > peak)
+                    peak = a;
+
+                if (a == 0)
+                    zeros++;
+
+                count++;
+            }
+
+            if (timestamps) {
+                uint64_t ts = 0;
+
+                if (ioctl(g_audio_loopback_fd,
+                          LOOPBACK_IOC_TIMESTAMP, &ts) < 0) {
+                    perror("[loopback] timestamp ioctl");
+                    timestamps = 0;
+                } else {
+                    if (last_ts && ts < last_ts) {
+                        backwards++;
+                    } else if (last_ts) {
+                        uint64_t dt = ts - last_ts;
+
+                        if (dt < min_dt)
+                            min_dt = dt;
+                        if (dt > max_dt)
+                            max_dt = dt;
+                        if (dt > 24000)
+                            gaps++;
+                    }
+
+                    last_ts = ts;
+                }
+            }
+        }
+
+        long long now = ak_mono_ms();
+
+        if (now - last_log >= 1000) {
+            printf("[loopback] frames=%u samples=%u "
+                   "peak=%u zeros=%u empty=%u "
+                   "delta_us=%llu..%llu gaps=%u backwards=%u\n",
+                   frames, count, peak, zeros, empty,
+                   (unsigned long long)
+                       (min_dt == UINT64_MAX ? 0 : min_dt),
+                   (unsigned long long)max_dt,
+                   gaps, backwards);
+
+            fflush(stdout);
+
+            frames = count = zeros = peak = empty = 0;
+            gaps = backwards = 0;
+            min_dt = UINT64_MAX;
+            max_dt = 0;
+            last_log = now;
+        }
+
+        if (wait) {
+            pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+            usleep(10000);
+            pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+        }
+    }
+
+    ioctl(g_audio_loopback_fd, LOOPBACK_IOC_RESET, 0);
+
+    fprintf(stderr, "[loopback] probe stopped after error\n");
+    fflush(stderr);
+
+    return NULL;
+}
+
+static void loopback_probe_stop(void)
+{
+    if (!g_loopback_probe_started)
+        return;
+
+    printf("[loopback] stopping probe\n");
+    fflush(stdout);
+
+    pthread_cancel(g_loopback_probe_tid);
+    pthread_join(g_loopback_probe_tid, NULL);
+
+    ioctl(g_audio_loopback_fd, LOOPBACK_IOC_RESET, 0);
+    g_loopback_probe_started = 0;
+
+    printf("[loopback] probe stopped\n");
+    fflush(stdout);
+}
+
+static void loopback_probe_start(const struct talk_pars *play)
+{
+    const char *env = getenv("AK_LOOPBACK_PROBE");
+
+    if (!env || strcmp(env, "1") != 0 ||
+        g_loopback_probe_attempted)
+        return;
+
+    g_loopback_probe_attempted = 1;
+
+    if (g_audio_loopback_fd < 0)
+        return;
+
+    if (play->rate != 8000 ||
+        play->channels != 2 ||
+        play->sample_bits != 16 ||
+        play->period_bytes != LOOPBACK_PERIOD_BYTES) {
+        fprintf(stderr, "[loopback] incompatible playback geometry\n");
+        return;
+    }
+
+    int flags = fcntl(g_audio_loopback_fd, F_GETFL);
+
+    if (flags < 0 ||
+        fcntl(g_audio_loopback_fd, F_SETFL,
+              flags | O_NONBLOCK) < 0) {
+        perror("[loopback] O_NONBLOCK");
+        return;
+    }
+
+    struct talk_pars pars = {
+        .id           = 0,
+        .rate         = 8000,
+        .channels     = 1,
+        .sample_bits  = 16,
+        .period_bytes = LOOPBACK_PERIOD_BYTES,
+        .periods      = 16,
+        .reserved     = 0
+    };
+
+    if (ioctl(g_audio_loopback_fd,
+              LOOPBACK_IOC_PREPARE, &pars) < 0) {
+        perror("[loopback] PREPARE");
+        return;
+    }
+
+    printf("[loopback] PREPARE OK: 8000Hz mono "
+           "16bit DMA period=512 read=256\n");
+    fflush(stdout);
+
+    int rc = pthread_create(&g_loopback_probe_tid, NULL,
+                            loopback_probe_worker, NULL);
+
+    if (rc != 0) {
+        fprintf(stderr, "[loopback] pthread_create: %s\n",
+                strerror(rc));
+        ioctl(g_audio_loopback_fd, LOOPBACK_IOC_RESET, 0);
+        return;
+    }
+
+    g_loopback_probe_started = 1;
+}
+
 static int talk_start_stream(int fd)
 {
     struct talk_pars p;
@@ -288,6 +501,7 @@ static int talk_start_stream(int fd)
     int v;
     v = 1;                if (ioctl(fd, TALK_IOC_SPEAKER, &v) < 0) perror("[talk] SET_SPEAKER");
     v = g_talk_cfg.gain;  if (ioctl(fd, TALK_IOC_GAIN, &v) < 0)    perror("[talk] SET_GAIN");
+    loopback_probe_stop();
     if (ioctl(fd, TALK_IOC_PREPARE, &p) < 0) {
         printf("[talk] PREPARE failed: %s\n", strerror(errno));
         return -1;
@@ -297,6 +511,7 @@ static int talk_start_stream(int fd)
         printf("[talk] RESUME failed: %s\n", strerror(errno));
         return -1;
     }
+    loopback_probe_start(&p);
     printf("[talk] speaker ON, stream started (gain=%d src=%d ch=%d period=%d)\n",
            g_talk_cfg.gain, g_talk_cfg.src, g_talk_cfg.channels, g_talk_cfg.period_bytes);
     g_talk_active = 1;
@@ -544,12 +759,24 @@ static void audio_close(void)
     audio_close_aux();
 }
 
+#define TALK_ECHO_TAIL_MS 320
+
+static int half_duplex_active(void)
+{
+    talk_cfg_t cfg;
+    audio_talk_get_cfg(&cfg);
+    return !cfg.duplex && audio_talk_active();
+}
+
 static void *audio_capture_loop(void *arg)
 {
     (void)arg;
 
     int consecutive_fails = 0;
+    long long mute_until_ms = 0;
+
     while (g_audio_running) {
+        int mute_before = half_duplex_active();
         struct audio_slot *slot = &g_ring[g_ring_write % AUDIO_RING_SLOTS];
         ssize_t n = read(g_audio_fd, slot->samples, sizeof(slot->samples));
         if (n < 0) {
@@ -571,6 +798,22 @@ static void *audio_capture_loop(void *arg)
             usleep(10000);
             continue;
         }
+        if ((size_t)n > sizeof(slot->samples) || n % 2)
+            continue;
+
+        int mute_after = half_duplex_active();
+        long long now = ak_mono_ms();
+
+        if (mute_before || mute_after)
+            mute_until_ms = now + TALK_ECHO_TAIL_MS;
+
+        talk_cfg_t cfg;
+        audio_talk_get_cfg(&cfg);
+
+        if (!cfg.duplex &&
+            (mute_before || mute_after || now < mute_until_ms))
+            memset(slot->samples, 0, (size_t)n);
+
         slot->n_samples = (size_t)n / sizeof(int16_t);
         g_ring_write++;
     }
@@ -649,6 +892,7 @@ void audio_stop(void)
         pthread_join(g_audio_tid, NULL);
         g_audio_thread_started = 0;
     }
+    loopback_probe_stop();
     audio_close();
     printf("[audio] All audio threads stopped and devices closed\n");
     fflush(stdout);
@@ -669,7 +913,7 @@ int audio_get_frame(int16_t *buf, size_t max_samples, size_t *out_samples)
     memcpy(buf, slot->samples, n * sizeof(int16_t));
     /* Half-duplex: while the speaker is talking the mic would mostly pick up
      * the speaker itself (echo / feedback towards the viewer) — send silence. */
-    if (g_talk_active && !g_talk_cfg.duplex)
+    if (half_duplex_active())
         memset(buf, 0, n * sizeof(int16_t));
     *out_samples = n;
     g_ring_read++;
