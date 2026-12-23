@@ -153,8 +153,8 @@ static void do_list(int fd)
      * not live-settable yet — no confirmed ioctl to update rc params on an
      * already-created encoder channel without a DEACTIVATE/CREATE_ENC
      * cycle. Reported for visibility only. */
-    reply(fd, "venc.minqp=24 (read-only)");
-    reply(fd, "venc.maxqp=38 (read-only)");
+    reply(fd, "venc.minqp=28 (read-only)");
+    reply(fd, "venc.maxqp=43 (read-only)");
     reply(fd, ".");
 }
 
@@ -189,8 +189,8 @@ static void do_get(int fd, const char *param)
         else reply(fd, "ERR unknown param %s", param);
     }
     else if (!strcmp(param, "audio.mic_gain"))        reply(fd, "audio.mic_gain=%d", audio_get_mic_gain());
-    else if (!strcmp(param, "venc.minqp"))            reply(fd, "venc.minqp=24 (read-only)");
-    else if (!strcmp(param, "venc.maxqp"))            reply(fd, "venc.maxqp=38 (read-only)");
+    else if (!strcmp(param, "venc.minqp"))            reply(fd, "venc.minqp=28 (read-only)");
+    else if (!strcmp(param, "venc.maxqp"))            reply(fd, "venc.maxqp=43 (read-only)");
     else                                              reply(fd, "ERR unknown param %s", param);
 }
 
