@@ -26,6 +26,38 @@ if [ -f "$WPA_CONF" ] && ! ps | grep -v grep | grep -q wpa_supplicant; then
     touch /tmp/connect_type_wifi
 fi
 
+# --- Timezone configuration ---
+TZ='CET-1CEST,M3.5.0/2,M10.5.0/3'
+
+if [ -s /etc/config/TZ ]; then
+    TZ=$(cat /etc/config/TZ)
+fi
+
+export TZ
+
+# --- Network time synchronization ---
+# Start asynchronously so RTSP does not depend on network availability.
+NTP_ENABLED=1
+NTP_SERVER=pool.ntp.org
+
+if [ -f /etc/config/ntp.conf ]; then
+    . /etc/config/ntp.conf
+fi
+
+if [ "$NTP_ENABLED" = "1" ] && ! ps | grep -q '[b]usybox ntpd' >/dev/null 2>&1; then
+    echo "ak_rtsp_wrapper: starting NTP ($NTP_SERVER)"
+    busybox ntpd -n -p "$NTP_SERVER" &
+fi
+
+# --- Hardware timestamp ---
+AK_OSD_ENABLE=1
+
+if [ -f /etc/config/osd.conf ]; then
+    . /etc/config/osd.conf
+fi
+
+export AK_OSD_ENABLE
+
 /usr/bin/ak_rtsp
 RET=$?
 exit $RET
