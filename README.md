@@ -1,317 +1,505 @@
-# LSC Smart Connect Indoor IP Camera (AK3918AV130) Custom Firmware
+# LSC Smart Connect — Custom Firmware (AK3918AV130)
 
+[![Release](https://img.shields.io/badge/release-v1.0.0-blue)](https://git.uzurka.fr/uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/tag/v1.0.0)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![SoC](https://img.shields.io/badge/SoC-Anyka%20AK3918AV130-orange.svg)]()
-[![Sensor](https://img.shields.io/badge/Sensor-GalaxyCore%20GC20C3%201080p-green.svg)]()
-[![Stream](https://img.shields.io/badge/Stream-RTSP%20H.264%20%2B%20PCM%20Audio-red.svg)]()
+[![Video](https://img.shields.io/badge/video-1080p%20H.264-green.svg)]()
+[![Audio](https://img.shields.io/badge/audio-two--way-red.svg)]()
 
-A standalone, 100% cloud-free custom firmware and native RTSP server for the **LSC Smart Connect Smart Indoor IP Camera 1080p HD** (Action SKU `SI B26101`, model `3215672.2`).
+Cloud-independent application firmware for the **LSC Smart Connect Smart Indoor IP Camera 1080p HD**, sold by Action (model `3215672.2`, SKU `SI B26101`), based on the Anyka AK3918AV130 SoC.
 
-This project completely removes the proprietary Tuya cloud agent (`anyka_ipc`) and replaces it with a lightweight, reverse-engineered C application (`ak_rtsp`) that streams pristine 1080p H.264 video and synchronized audio directly to your local network (Home Assistant, Synology Surveillance Station, Frigate, go2rtc, VLC).
+The firmware replaces the stock Tuya cloud application with a lightweight native RTSP server, `ak_rtsp`, for local video surveillance and home automation. It retains the original kernel and hardware drivers and replaces the APP partition only.
 
----
+This repository is an independently maintained fork of [FluxAlchemist's original project](https://github.com/FluxAlchemist/LSC_AK3918AV130_cam_custom_firmware), with additional OSD, audio, RTSP and home automation improvements.
 
-![Camera Front & PCB](images/1.jpg)
+![Camera front and PCB](images/1.jpg)
 
----
+**Latest release:** [v1.0.0 — First stable release](https://git.uzurka.fr/uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/tag/v1.0.0)
 
-## ⚠️ Important Disclaimer & Risks
+## Features
 
-> ⚠️ **CAUTION: FLASHING AND MODIFYING THIS DEVICE IS STRICTLY AT YOUR OWN RISK.**
->
-> - **Experimental Codebase:** This is the public release of a much larger private reverse-engineering project. The reverse engineering itself — reading UART logs, decompiling `anyka_ipc` in Ghidra, strace-capturing the stock RTSP session, cross-referencing ioctl structs, etc. — was done by hand over many sessions. This public repository (its structure, docs, and some cleanup/refactoring) was then compiled and organized with AI assistance from that original project. While core streaming and hardware drivers have been verified on test units, the codebase has **not been exhaustively tested by hand across all conditions or manufacturing batches** and carries inherent experimental risks.
-> - **Risk of Permanent Hardware Bricking:** Writing to the SPI NOR flash chip carries a real risk of permanently bricking your camera. In the worst case, a corrupted flash may result in an unrecoverable hard brick that can only be fixed by physically desoldering the flash chip and using an external SPI programmer (e.g. CH341A).
-> - **No Liability:** The authors and contributors of this repository accept **zero liability or responsibility** for damaged hardware, bricked cameras, data loss, or voided warranties.
-> - **Windows + WSL only.** Every tool, script, and workflow in this repo (the .NET serial console, the `zig cc` cross-build, the WSL `mksquashfs` packaging step) has only ever been developed and tested on Windows 11 with WSL/Ubuntu. Native Linux or macOS hosts, other WSL distros, or other cross-compilers may well work, but they are **completely untested** — you're on your own figuring out any path/tooling differences if you go that route.
-> - **Always make a complete flash backup** before attempting to flash any custom image.
-> - **Always double-check the flash verification logs** before disconnecting power.
-> - If flashing fails or reports errors, **DO NOT power cycle**—attempt to flash your stock backup immediately!
+| Feature | Description |
+|---|---|
+| Local streaming | Native RTSP server on TCP port 554, with no Tuya cloud dependency |
+| Video | Hardware-encoded 1920 × 1080 H.264, VBR+ rate control |
+| H.264 compatibility | Cached SPS/PPS in SDP and stream initialization on IDR frames |
+| Hardware OSD | Transparent date/time overlay, refreshed every second using triple-buffered DMA |
+| Time synchronization | Configurable NTP server and POSIX timezone |
+| Night vision | Automatic day/night switching, manual override and 5-second switching cooldown |
+| Audio | 8 kHz mono linear PCM capture and G.711 RTSP speaker backchannel |
+| Intercom | Bidirectional audio with half-duplex echo suppression enabled by default |
+| Tuning | Local TCP interface (port 8091) for ISP, exposure, night mode and audio controls |
+| Integrations | Frigate, go2rtc, Home Assistant and RTSP-compatible clients |
+| Deployment | Chunked 4 KiB MTD flash writer with immediate read-back verification and retry |
 
----
+The RTSP application is written in C and uses [OpenIPC's SmolRTSP](https://github.com/OpenIPC/smolrtsp). It interfaces directly with the Anyka ISP, video encoder and PCM character devices rather than relying on the stock cloud application's userspace SDK.
 
-## Key Features
-
-- **100% Cloud-Free (De-Tuyafied):** Tuya cloud daemons, MQTT beacons, and telemetry binaries are completely eliminated.
-- **Native SmolRTSP Streaming Engine:** Lightweight standalone C server (`ak_rtsp`, ~126 KB) built on [OpenIPC's SmolRTSP](https://github.com/OpenIPC/smolrtsp) library, interfacing directly with the Anyka hardware ISP and H.264 encoder.
-- **1080p High-Quality Video:** Full 1920x1080 resolution at 15–25 FPS with calibrated ISP parameters (color correction matrix, white balance gains, noise reduction, and VBR+ rate control).
-- **Synchronized Audio:** Captures from on-board microphone via `/dev/pcmC0D0c` streamed over RTP (L16 / 8000 Hz) with RTCP Sender Reports for jitter-free playback in VLC and NVRs.
-- **IR-Cut & Night Mode:** Dual GPIO solenoid pulse control for daytime IR-cut filtration and night vision illumination.
-- **Hardened MTD Flasher (`flash_tool`):** Chunked 4KB write/verify/retry flasher that avoids the SPI-NOR DMA corruption bugs common when writing flash over active network/camera drivers.
-- **Hardware Toolkit:** Includes an automated ESP32 U-Boot interceptor bridge and a high-performance Windows .NET 9 WinUI serial console.
-
----
-
-## 📷 Current Status & Image Quality
-
-> ℹ️ **Image Quality Notice:**  
-> The custom firmware is fully functional and stable for continuous 24/7 streaming. However, **the dynamic image tuning (contrast, wide-dynamic range curves, and auto-exposure adjustments) is still somewhat behind the stock Tuya firmware's proprietary closed-source tuning**.  
-> We have calibrated the static white balance gains (`R=460, G=256, B=504`) to fix the raw sensor blue tint and tuned VBR+ rate control to minimize macroblocking, but there is ample room for future community improvement and tuning of the 24-module Anyka ISP pipeline! Pull requests and ISP tuning experiments are very welcome.
-
-| | Stock Tuya (`anyka_ipc`) | This Firmware (`ak_rtsp`) |
-|---|:---:|:---:|
-| **Static scene** | ![Stock stable](images/video_out/anyka_stable.png) | ![Custom stable](images/video_out/ours_stable.png) |
-| **Motion** | ![Stock movement](images/video_out/anyka_movement.png) | ![Custom movement](images/video_out/ours_movement.png) |
-
-### Known Limitations
-
-- **No dynamic auto white balance (AWB).** White balance uses fixed, hand-calibrated gains
-  (see above) rather than tracking scene color temperature dynamically. In practice, the stock
-  Tuya firmware doesn't appear to do dynamic AWB either in the scenes tested so far, so this may
-  not be a real functional gap — but it's worth knowing if your lighting varies a lot.
-- **Two-way audio (speaker output) is not supported.** Microphone capture → RTP streaming
-  (camera-to-viewer audio) is fully working, but the reverse direction (playback through the
-  camera's on-board speaker, e.g. for NVR "talk" features) is not implemented. Out of scope for
-  now — may be revisited in the future.
-
----
-
-## Hardware Overview
+## Supported hardware
 
 | Component | Specification |
 |---|---|
-| **Retail Model** | LSC Smart Connect Smart Indoor IP Camera 1080p HD (Action) |
-| **Model / SKU** | `3215672.2` / `SI B26101` |
-| **PCB Revision** | `IPC280KG2-GNA-MAIN-V1.0` (Circular PCB, 2025-08-28) |
-| **SoC** | Anyka AK3918AV130 (ARM926EJ-S @ 400 MHz) |
-| **Image Sensor** | GalaxyCore GC20C3 (2MP 1/2.9" CMOS, I2C bus) |
-| **Flash Memory** | 8 MiB SPI NOR (`XM25QH64D` / Winbond SOIC-8) |
-| **Wireless** | Altobeam ATBM6012BX / ATBM6x3x USB WiFi |
-| **Power** | USB-C 5V / 1A |
+| Retail model | LSC Smart Connect Smart Indoor IP Camera 1080p HD (Action) |
+| Model / SKU | `3215672.2` / `SI B26101` |
+| PCB revision | `IPC280KG2-GNA-MAIN-V1.0` (circular PCB, 2025-08-28) |
+| SoC | Anyka AK3918AV130 (ARM926EJ-S) |
+| Image sensor | GalaxyCore GC20C3 (2 MP, I²C) |
+| Flash | 8 MiB SPI NOR |
+| Wi-Fi | Altobeam ATBM6012BX / ATBM6x3x USB Wi-Fi |
+| Power | USB-C, 5 V |
 
-> ℹ️ **NOTE:** This repository is tailored for **Revision 2** (circular PCB, Anyka AK3918AV130). Older revisions with rectangular boards used different SoCs (AK3918EV200 or GK7102) which have different register maps and flash partitioning.
+**Only the described hardware revision is supported.** Other LSC cameras, including models with rectangular PCBs and AK3918EV200 or Goke SoCs, may have incompatible flash layouts and hardware interfaces.
 
----
+See [Hardware & UART](docs/hardware_and_uart.md) for identification, board photographs and recovery access.
 
-## Step 0: MANDATORY — Dump Your Stock Firmware Backup!
+## Before you flash — mandatory checks
 
-Before doing anything else, connect to your camera shell (via UART or Telnet) and create a full backup of all 8 flash partitions:
+> [!WARNING]
+> Flashing may render your camera unusable. Always make a complete stock firmware backup, confirm the exact hardware revision and partition layout, and have a working recovery procedure before writing to flash. Never power-cycle the camera if write verification fails.
+>
+> This firmware has not been formally security-audited. Keep RTSP, Telnet and the tuning interface on a trusted or isolated network; do not expose them directly to the Internet.
+
+The prebuilt image is based on a specific stock APP partition. Even a camera with the same model number may ship with a different firmware version. **Do not flash the prebuilt release unless the stock APP dump matches the reference checksums below.**
+
+### 1. Check the partition layout
+
+On the camera, before any flash operation:
 
 ```sh
-# 1. Mount SD card and create backup directory
-mount -t vfat /dev/mmcblk0p1 /mnt
-mkdir -p /mnt/original_firmware
-
-# 2. Dump all partitions
-dd if=/dev/mtdblock0 of=/mnt/original_firmware/mtdblock0.bin bs=64k
-dd if=/dev/mtdblock1 of=/mnt/original_firmware/mtdblock1.bin bs=64k
-dd if=/dev/mtdblock2 of=/mnt/original_firmware/mtdblock2.bin bs=64k
-dd if=/dev/mtdblock3 of=/mnt/original_firmware/mtdblock3.bin bs=64k
-dd if=/dev/mtdblock4 of=/mnt/original_firmware/mtdblock4.bin bs=64k
-dd if=/dev/mtdblock5 of=/mnt/original_firmware/mtdblock5.bin bs=64k
-dd if=/dev/mtdblock6 of=/mnt/original_firmware/mtdblock6.bin bs=64k
-dd if=/dev/mtdblock7 of=/mnt/original_firmware/mtdblock7.bin bs=64k
-sync
+cat /proc/mtd
 ```
 
-Keep a copy of `/mnt/original_firmware/` safely on your computer!
+The supported layout is:
 
----
+```text
+dev:    size   erasesize  name
+mtd0: 00032000 00001000 "UBOOT"
+mtd1: 00001000 00001000 "ENV"
+mtd2: 00001000 00001000 "ENVBK"
+mtd3: 00010000 00001000 "DTB"
+mtd4: 00180000 00001000 "KERNEL"
+mtd5: 000fc000 00001000 "ROOTFS"
+mtd6: 00040000 00001000 "CONFIG"
+mtd7: 00500000 00001000 "APP"
+```
 
-## Quick Installation Guide
+### 2. Back up the entire original firmware
 
-### Step 1: Prepare the MicroSD Card
-Format a MicroSD card as FAT32 and copy the following files:
-- `custom_firmware/ak_rtsp_firmware_YYYYMMDD_HHMMSS.squashfs` (the padded firmware image — see
-  [Building Your Own Firmware](docs/building_your_own_firmware.md) for how to produce this)
-- `flash_tool` (pre-compiled binary from `src/ak_rtsp/`)
-- `tools/flash_scripts/install_with_flash_tool.sh`
-- `tools/flash_scripts/restore.sh` *(for safety fallback)*
-- `original_firmware/mtdblock*.bin` *(your stock backup)*
+Obtain authorized shell access using the [hardware and UART guide](docs/hardware_and_uart.md). Insert a FAT32 microSD card with sufficient space, mount it if necessary and verify that it is mounted at `/mnt` before continuing.
 
-### Step 2: Connect & Run Flashing Script
-Insert the SD card, connect to the camera over Telnet (or UART), mount the card, and execute:
 ```sh
 mount -t vfat /dev/mmcblk0p1 /mnt
-sh /mnt/install_with_flash_tool.sh
+df -h /mnt
 ```
 
-### Step 3: Check Verification Output!
-> 🛑 **IMPORTANT: Always verify the tool output before powering down:**
-> ```text
-> FAULT SUMMARY: 0/1280 chunks needed retry, 0 total failed verify attempts.
-> Flashing and verification completed successfully!
-> ```
-> If any errors are displayed, **DO NOT DISCONNECT POWER!** Run `sh /mnt/restore.sh` to revert to your stock firmware image first.
+Use a new backup directory. Do not overwrite an existing stock backup.
 
-### Step 4: Power Cycle by Hand
-> ℹ️ **NOTE:** The software `reboot` command **does not work reliably** on this hardware platform.  
-> **Unplug and reconnect the USB-C power cable by hand** to power cycle the camera.
+```sh
+(
+    set -e
+    mkdir /mnt/original_firmware
+    for i in 0 1 2 3 4 5 6 7; do
+        dd if="/dev/mtdblock$i" of="/mnt/original_firmware/mtdblock$i.bin" bs=64k
+    done
+    sync
+)
+```
 
----
+Check that all eight dumps are present, that their sizes agree with the partition map, and copy them off the camera onto a separate device. Keep the CONFIG partition and the other original dumps private: they may contain device-specific settings and credentials.
 
-## RTSP Stream URLs
+### 3. Verify stock firmware compatibility
 
-Once booted into the custom firmware, the camera serves RTSP on standard port 554.
+Reference for the original, unmodified APP partition:
 
-The custom `ak_rtsp` server is **path-agnostic** (it serves the 1080p video + audio stream on any requested path or root `/`):
+| Property | Expected value |
+|---|---|
+| Dump | `mtdblock7.bin` |
+| Partition | APP (`/dev/mtd7`) |
+| Size | 5,242,880 bytes (5 MiB) |
+| MD5 | `edbcdd5092ba7f7c9293cdd1a2295bd9` |
+| SHA-256 | `45287071ff1b726fd2dd282df457cb4a63142ee6a79578e1971acd59aa59da90` |
 
-| Format | RTSP URL Example | Notes |
+On your PC, from the directory containing the original dumps:
+
+```bash
+stat -c '%s bytes' mtdblock7.bin
+md5sum mtdblock7.bin
+sha256sum mtdblock7.bin
+```
+
+Both checksums and the size must match. These are **stock firmware checksums**, not the checksums of the custom release.
+
+If the stock dump differs, stop. Investigate the differences and consider [building from your own dump](docs/building_your_own_firmware.md) rather than flashing the supplied image. A matching checksum is necessary for this prebuilt image but does not by itself establish full hardware compatibility.
+
+## Installation
+
+### 1. Download and verify the release
+
+Download the two assets from [v1.0.0](https://git.uzurka.fr/uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/tag/v1.0.0):
+
+- `ak_rtsp_firmware_v1.0.0.squashfs`
+- `ak_rtsp_firmware_v1.0.0.squashfs.sha256`
+
+On your PC, in the download directory:
+
+```bash
+sha256sum -c ak_rtsp_firmware_v1.0.0.squashfs.sha256
+stat -c '%s bytes' ak_rtsp_firmware_v1.0.0.squashfs
+md5sum ak_rtsp_firmware_v1.0.0.squashfs
+```
+
+The SHA-256 verification must report `OK`; the image must be exactly 5,242,880 bytes. The MD5 of the v1.0.0 release image is `bd6f58af1753c8a09214614d7f417bd7`.
+
+### 2. Prepare the microSD card
+
+Copy the verified image, the ARM `flash_tool` binary (see [Building from source](#building-from-source)), and the recovery tools from `tools/flash_scripts/` onto the FAT32 card. Retain the stock firmware backup on your PC even if a copy is also on the card.
+
+This example flashes an explicitly named image using the raw MTD device. The legacy `install_with_flash_tool.sh` selects timestamp-named images under `/mnt/custom_firmware/`; it does not necessarily recognize version-named release assets. Do not rely on its automatic selection for this release.
+
+### 3. Verify the transferred image and flash
+
+On the authorized camera shell, with the SD card mounted at `/mnt`:
+
+```sh
+ls -l /dev/mtd7
+cat /proc/mtd
+chmod +x /mnt/flash_tool
+md5sum /mnt/ak_rtsp_firmware_v1.0.0.squashfs
+stat -c '%s bytes' /mnt/ak_rtsp_firmware_v1.0.0.squashfs
+```
+
+Confirm the image MD5 and size against the values above. Confirm that `/dev/mtd7` is the character device for the APP partition. Verify that the recovery tools and original backup are available before continuing.
+
+```sh
+/mnt/flash_tool /mnt/ak_rtsp_firmware_v1.0.0.squashfs /dev/mtd7
+echo "Exit code: $?"
+```
+
+The verified flasher erases, writes and reads back the raw flash in 4 KiB chunks. Do not substitute a plain `dd` write to `/dev/mtdblock7`; the upstream project documented write corruption under SPI-NOR/DMA contention.
+
+Proceed only if the tool reports successful verification of every chunk and returns exit code 0. If it reports a failure, **do not disconnect power**. Investigate and restore your known-good backup as described in the [flashing and recovery documentation](docs/firmware_building_and_flashing.md).
+
+### 4. Power-cycle and validate
+
+After successful verification, unplug and reconnect USB-C power manually. The software reboot command is not reliable on all supported units.
+
+Connect to the camera and check:
+
+```sh
+pidof ak_rtsp
+md5sum /usr/bin/ak_rtsp
+date
+ps | grep '[n]tpd'
+```
+
+The v1.0.0 `ak_rtsp` binary has MD5 `d8ccf4d2f54f5fc1b44a7132d4aaefe9`.
+
+Allow time for network initialization and NTP synchronization. Use the RTSP and tuning interfaces below to check video, audio, OSD and day/night behavior.
+
+## RTSP streaming
+
+The camera exposes a single native H.264 stream with linear PCM audio. The root path is sufficient; named paths such as `/live` and `/main_ch` are equivalent.
+
+```text
+rtsp://<camera-ip>:554/
+```
+
+Example using FFplay on your PC (replace the example address):
+
+```bash
+ffplay -rtsp_transport tcp rtsp://192.168.1.50:554/
+```
+
+The video is 1920 × 1080; frame rate can vary with exposure and lighting. The microphone uses L16, 8 kHz, mono, 16-bit. Compatible clients can request the RTSP backchannel to send G.711 A-law or μ-law audio to the camera speaker.
+
+Use a restreamer such as go2rtc for multiple consumers instead of assuming that the embedded server can handle arbitrary concurrent sessions.
+
+## OSD and time configuration
+
+The firmware wrapper enables the hardware OSD at boot. It draws a transparent timestamp overlay directly through the Anyka ISP and refreshes the seconds dynamically.
+
+The optional persistent configuration files are:
+
+| File | Purpose | Example contents |
 |---|---|---|
-| **Root (Simplest)** | `rtsp://<camera-ip>:554/` | 1920x1080 H.264 + Synchronized L16 Audio |
-| **Named Path (Optional)** | `rtsp://<camera-ip>:554/live` or `/main_ch` | Any sub-path works interchangeably |
+| `/etc/config/TZ` | POSIX timezone string | `CET-1CEST,M3.5.0/2,M10.5.0/3` |
+| `/etc/config/ntp.conf` | NTP settings | `NTP_ENABLED=1` and `NTP_SERVER=192.168.1.1` on separate lines |
+| `/etc/config/osd.conf` | OSD enable/disable | `AK_OSD_ENABLE=1` or `AK_OSD_ENABLE=0` |
 
-*(Note: `rtsp://<camera-ip>:554/main_ch` was the legacy path used by the original Tuya firmware, which continues to work seamlessly).*
+A reachable local NTP server is recommended for an isolated camera network. The wrapper defaults to `pool.ntp.org` if no NTP server is specified. The default timezone is Central European time with daylight saving.
 
----
+Configuration is read at application startup. Keep shell configuration files trusted: the wrapper sources the NTP and OSD configuration. The camera may boot with an incorrect date until NTP synchronizes.
 
-## Repository Structure
+See [OSD reverse engineering notes](docs/osd_reverse_engineering.md) for the hardware implementation and DMA safety considerations.
 
-```
-.
-├── docs/                                # Technical Documentation & Guides
-│   ├── hardware_and_uart.md             # Disassembly, UART pads, U-Boot shell & photos
-│   ├── flash_partition_map_and_rootfs.md# Flash layout, stock boot traps, de-Tuyafication
-│   ├── firmware_building_and_flashing.md# Build guide & SPI-NOR DMA contention gotchas
-│   ├── camera_and_audio_pipeline.md     # ISP registers, div0 kernel fix, audio capture
-│   └── building_your_own_firmware.md    # WSL setup, dump/unsquash/patch/rebuild your own image
-├── images/                              # Hardware photographs and diagrams
-├── src/
-│   └── ak_rtsp/                         # Standalone C RTSP server & flash_tool source
-│       ├── Makefile                     # Cross-compilation Makefile (Zig / Anyka GCC)
-│       ├── build_firmware.sh            # Patches your own app_extracted/ dump & repacks squashfs
-│       ├── main.c                       # System bring-up and orchestration
-│       ├── isp.c / isp.h                # GC20C3 134-reg init & 24-module ISP pipeline
-│       ├── vi.c / vi.h                  # Video input channels (1080p slice mode)
-│       ├── venc.c / venc.h              # H.264 hardware encoder setup (VBR+)
-│       ├── rtsp.c / rtsp.h              # RTSP / RTP server & RTCP Sender Reports
-│       ├── audio.c / audio.h            # ALSA PCM mic capture & ring buffer
-│       ├── ircut.c / ircut.h            # IR-cut solenoid pulse controller
-│       ├── ae.c / night.c               # Hardware auto-exposure & day/night switching
-│       ├── flash_tool.c                 # Chunked verified MTD SPI-NOR flasher
-│       └── arm_atomics.S                # ARMv5TE legacy atomic stubs
-└── tools/
-    ├── flash_scripts/                   # Deployment and flash management scripts
-    │   ├── install_with_flash_tool.sh   # Primary proven Telnet/UART MTD flasher
-    │   ├── install_ak_rtsp_firmware.sh  # Bare UART fallback flasher
-    │   ├── pad_build.sh                 # SquashFS padding & timestamp naming script
-    │   ├── restore.sh                   # Restore stock APP partition
-    │   ├── restore_full_firmware.sh     # Restore ALL stock partitions
-    │   └── ...
-    ├── firmware_patch_templates/        # The actual de-Tuyafication patch (process.ini + wrapper)
-    └── hardware_debug/                  # Hardware tools
-        ├── lolin32_uart_bridge/         # ESP32 auto U-Boot interception firmware
-        └── serial_console_dotnet/       # WinUI 3 serial terminal with base64 transfer
+## Live tuning and night vision
+
+The local TCP tuning interface listens on port 8091. Example commands from a PC:
+
+```bash
+printf 'LIST\n' | timeout 3 nc 192.168.1.50 8091
+printf 'GET night.state\n' | timeout 3 nc 192.168.1.50 8091
+printf 'GET night.mode\n' | timeout 3 nc 192.168.1.50 8091
 ```
 
----
+Force illumination/night vision or return to automatic mode:
 
-## Building from Source
+```bash
+printf 'SET night.mode night\n' | timeout 3 nc 192.168.1.50 8091
+printf 'SET night.mode day\n'   | timeout 3 nc 192.168.1.50 8091
+printf 'SET night.mode auto\n'  | timeout 3 nc 192.168.1.50 8091
+```
 
-### Prerequisite: SmolRTSP
-`ak_rtsp` is **not** linked against a prebuilt SmolRTSP library — its `Makefile` compiles
-[OpenIPC's SmolRTSP](https://github.com/OpenIPC/smolrtsp) sources directly into the `ak_rtsp`
-binary, and expects to find them as a sibling directory: `../smolrtsp` relative to
-`src/ak_rtsp/` — i.e. checked out at **`src/smolrtsp`**, next to `src/ak_rtsp/` (not at the repo
-root). This is *not* included in this repository. Before building, clone it there and let CMake
-populate its own header-only dependencies (`slice99`, `datatype99`, `interface99`, `metalang99`)
-via FetchContent — you only need the *configure* step, not a full build:
+`night.state` reports the actual active day/night state; `night.mode` reports the requested operating mode. For home automation, explicitly restore `auto` after a temporary override (for example with an automation timer). Automatic return after a manual override is not implied by the firmware's 5-second anti-flap cooldown.
+
+Relevant v1.0.0 defaults:
+
+| Setting | Default |
+|---|---|
+| `night.lock_ms` | 5000 |
+| `talk.duplex` | 0 (half-duplex) |
+| `venc.minqp` | 28 (read-only) |
+| `venc.maxqp` | 43 (read-only) |
+| VBR+ maximum bitrate | 1536 kbps |
+
+Live tuning changes are not assumed persistent. The control socket can stay open to stream logs after sending a reply, so a netcat timeout does not necessarily mean the command failed. Inspect the returned response.
+
+## Frigate and go2rtc
+
+Frigate can ingest one RTSP connection from the camera, share it through its bundled go2rtc, and perform motion/object detection. Video can be copied without transcoding; converting the audio to Opus or AAC improves compatibility with browser players.
+
+Example configuration adapted from the tested integration (replace the IP addresses; merge into your existing Frigate configuration rather than overwriting it):
+
+```yaml
+go2rtc:
+  webrtc:
+    candidates:
+      - 192.168.1.10:8555
+  streams:
+    camera_lsc:
+      - rtsp://192.168.1.50:554/
+      - "ffmpeg:camera_lsc#audio=opus"
+      - "ffmpeg:camera_lsc#audio=aac"
+    camera_lsc_hd:
+      - "ffmpeg:camera_lsc#video=copy#audio=aac"
+
+cameras:
+  camera_lsc:
+    enabled: true
+    live:
+      streams:
+        HD AAC: camera_lsc_hd
+        Original: camera_lsc
+    ffmpeg:
+      inputs:
+        - path: rtsp://127.0.0.1:8554/camera_lsc
+          input_args: preset-rtsp-restream
+          roles:
+            - detect
+    detect:
+      enabled: true
+      width: 640
+      height: 360
+      fps: 5
+    motion:
+      enabled: true
+    objects:
+      track:
+        - person
+        - cat
+        - dog
+    record:
+      enabled: false
+```
+
+The 640 × 360 detection stream is a resized copy for analysis; it does not limit the native live stream to that resolution. Recording is intentionally disabled in this example. Configure MQTT separately for Home Assistant integration and select hardware acceleration appropriate to your server, if available.
+
+For two-way audio, use the original `camera_lsc` stream with WebRTC, which preserves the camera's backchannel. `camera_lsc_hd` is an optional AAC playback alternative, not a second connection directly to the camera and not intended for talkback.
+
+When running Frigate in a container, publish TCP 8554 if another system needs the RTSP restream and TCP/UDP 8555 for WebRTC clients, as appropriate for your network. Restrict access to the relevant clients. Use a valid HTTPS certificate for browser microphone permissions and secure WebSocket connections.
+
+## Home Assistant
+
+For a central Frigate deployment, use the [Frigate Home Assistant integration](https://github.com/blakeblackshear/frigate-hass-integration) and configure its MQTT connection. Home Assistant and Frigate must be able to reach each other's required services.
+
+A single camera card can provide both surveillance and talkback using the original stream. Example for [Advanced Camera Card](https://github.com/dermotduffy/advanced-camera-card):
+
+```yaml
+type: custom:advanced-camera-card
+cameras:
+  - engine: frigate
+    id: lsc_salon
+    title: LSC Camera
+    frigate:
+      camera_name: camera_lsc
+    live_provider: go2rtc
+    go2rtc:
+      stream: camera_lsc
+      modes:
+        - webrtc
+      metadata_fetch_timeout_seconds: 10
+```
+
+The card needs a working Frigate integration, a compatible browser and connectivity to the advertised WebRTC candidate. A separate go2rtc add-on on Home Assistant is not required for this topology. If live playback is unstable, test the native RTSP feed and the optional AAC stream independently.
+
+For night-vision automations, the direct TCP tuning interface is independent of Frigate. Use the camera's actual `night.state` to report the switch state and explicitly send `SET night.mode auto` when a temporary override expires.
+
+### Suggested network layout
+
+```text
+LSC camera (isolated LAN) <-- RTSP TCP 554 -- Frigate / go2rtc
+          ^                                      |
+          |                                      +-- MQTT --> Home Assistant broker
+          |                                      |
+   TCP 8091 from HA                     live streams / API
+                                                 |
+                                         Home Assistant / browser
+```
+
+Restrict the camera's management ports to trusted hosts. Allow only the minimum routes needed for RTSP, tuning and NTP. The browser may need direct access to Frigate's advertised WebRTC TCP/UDP 8555 candidate, not merely access to the Home Assistant frontend. Keep the internal go2rtc API and unauthenticated service ports private.
+
+## Known limitations
+
+- Brief artifacts may occur at RTSP reconnect or decoder initialization. The original VBR+ encoder settings (1536 kbps, QP 28–43) are retained for stability.
+- ISP tuning and image quality may still differ from the stock Tuya firmware. Automatic white balance is not implemented; the existing pipeline uses fixed calibrated gains.
+- Full-duplex acoustic echo cancellation is not implemented. Half-duplex suppresses microphone audio during speaker activity and for a short tail. Acoustic feedback is possible when the viewer's device is close to the camera.
+- The playback loopback probe is experimental and disabled by default; it is not an implemented echo canceller.
+- NTP synchronization can take time after a cold boot.
+- Other hardware revisions, firmware versions and long-term operation across all conditions are not exhaustively tested.
+- This is not a formally security-audited firmware or a complete open replacement of all vendor boot components. Do not expose its services publicly.
+
+The upstream project provides illustrative image comparisons (these are historical examples, not new benchmarks of v1.0.0):
+
+| Scene | Stock Tuya | Custom firmware (upstream) |
+|---|:---:|:---:|
+| Static | ![Stock static](images/video_out/anyka_stable.png) | ![Custom static](images/video_out/ours_stable.png) |
+| Motion | ![Stock motion](images/video_out/anyka_movement.png) | ![Custom motion](images/video_out/ours_movement.png) |
+
+## Building from source
+
+The known working workflow uses GNU Make and Zig natively in Windows PowerShell for ARM cross-compilation, and WSL/Ubuntu for SquashFS packaging. Other build environments may work but have not been comprehensively tested.
+
+### 1. SmolRTSP dependencies
+
+The Makefile builds SmolRTSP directly from the source tree expected at `src/smolrtsp/`, next to `src/ak_rtsp/`.
+
+From the repository root in WSL:
 
 ```bash
 cd src
 git clone https://github.com/OpenIPC/smolrtsp.git
 cd smolrtsp
-cmake -S . -B build   # populates build/_deps/{slice99,datatype99,interface99,metalang99}-src
+cmake -S . -B build
 ```
 
-If you don't have (or don't want to install) CMake, you can populate the same four dependencies
-by hand instead — this was verified to produce an identical, working build:
-```bash
-cd src/smolrtsp
-mkdir -p build/_deps
-cd build/_deps
-for pair in "slice99:v0.7.8" "metalang99:v1.13.5" "datatype99:v1.6.5" "interface99:v1.0.2"; do
-    name="${pair%%:*}"; tag="${pair##*:}"
-    curl -sL "https://github.com/hirrolot/$name/archive/refs/tags/$tag.tar.gz" -o "$name.tar.gz"
-    mkdir -p "${name}-src"
-    tar xzf "$name.tar.gz" -C "${name}-src" --strip-components=1
-    rm "$name.tar.gz"
-done
-```
-(These are the exact versions SmolRTSP's own `CMakeLists.txt` `FetchContent_Declare` calls
-pinned at the time this project was built — check that file if the upstream repo has since
-bumped them.)
+The CMake configure step populates the header-only dependencies in `build/_deps/`; a full standalone SmolRTSP build is not required. The upstream README documented the following dependency versions: slice99 v0.7.8, metalang99 v1.13.5, datatype99 v1.6.5 and interface99 v1.0.2. If the SmolRTSP project changes, check its dependency declarations and API compatibility. Exact reproducibility also depends on the SmolRTSP and Zig versions used.
 
-The resulting `src/smolrtsp/` tree (with `include/` and the populated `build/_deps/`) is exactly
-what `src/ak_rtsp/Makefile`'s include paths expect. **Verified working end-to-end** (both the
-CMake-less dependency fetch above and the full `make` build below were run against this exact
-repo and produced statically-linked ARM/EABI5 binaries with no errors). This has only been
-tested against the SmolRTSP revision available at the time this project was built — if the
-upstream repo has since diverged, some source-level adjustments in `src/ak_rtsp/rtsp.c`/`venc.c`
-may be needed.
+### 2. Cross-compile the application and flash tool
 
-### Prerequisite: GNU Make for Windows
-`make` for compiling `ak_rtsp` is run **natively on Windows, not inside WSL** (WSL is only used
-for the separate squashfs-packaging step in
-[Building Your Own Firmware](docs/building_your_own_firmware.md)). Windows doesn't ship `make`,
-so you need a native GNU Make on your `PATH`. This project was built against
-[GnuWin32 Make](https://gnuwin32.sourceforge.net/packages/make.htm) (GNU Make 3.81, installed to
-`C:\Program Files (x86)\GnuWin32\bin\make.exe` via its standalone installer) — that's an old,
-unmaintained package but it's a plain native `.exe` with no MSYS/Cygwin runtime needed, which is
-why it was picked. If you'd rather use a maintained source, a package manager works too and any
-recent GNU Make version should be fine:
-```powershell
-winget install GnuWin32.Make      # or: choco install make   /   scoop install make
-```
-Whichever you use, make sure `make.exe` ends up on `PATH` (open a new terminal after installing
-and confirm with `make --version`).
+Install native GNU Make and Zig on Windows. Verify that `make` and `zig` are available on the PowerShell PATH.
 
-### Compiling `ak_rtsp`
-You can cross-compile using [Zig](https://ziglang.org/) without needing complex toolchains installed:
+From the repository root in PowerShell:
 
 ```powershell
 cd src/ak_rtsp
+make clean
 make CC="zig cc -target arm-linux-musleabi -mcpu=arm926ej_s -static"
 ```
 
-### Compiling `flash_tool`
-```bash
-cd src/ak_rtsp
+Build the verified flasher separately if needed:
+
+```powershell
 zig cc -target arm-linux-musleabi -mcpu=arm926ej_s -static -O2 flash_tool.c -o flash_tool
 ```
 
-### Running the .NET Serial Console & Tuning Suite
+### 3. Package the firmware
+
+Follow [Building Your Own Firmware From Your Own Dump](docs/building_your_own_firmware.md) to prepare the original extracted APP filesystem. Do not use another camera's unrelated stock filesystem.
+
+From `src/ak_rtsp/` inside WSL, refresh the wrapper in an already-existing patched tree before rebuilding:
+
+```bash
+if [ -d app_patched/sbin ]; then
+    cp ../../tools/firmware_patch_templates/ak_rtsp_wrapper.sh \
+        app_patched/sbin/ak_rtsp_wrapper.sh
+    chmod +x app_patched/sbin/ak_rtsp_wrapper.sh
+fi
+
+bash build_firmware.sh
+```
+
+The build script reuses an existing `app_patched/` directory, so changes to firmware patch templates and other files must be synchronized deliberately. Verify that it contains the intended files derived from your stock dump.
+
+Check the produced image before any flash:
+
+```bash
+FW=$(ls -t ak_rtsp_firmware_*.squashfs | head -n1)
+echo "$FW"
+stat -c '%s bytes' "$FW"
+sha256sum "$FW"
+unsquashfs -cat "$FW" bin/ak_rtsp | md5sum
+md5sum ak_rtsp
+unsquashfs -cat "$FW" sbin/ak_rtsp_wrapper.sh |
+    grep -E 'AK_OSD_ENABLE|ntpd|TZ='
+```
+
+The image must be exactly 5 MiB, the embedded binary must match the freshly compiled binary, and the wrapper must contain the intended OSD and NTP configuration.
+
+### Serial console and hardware tools
+
+The upstream Windows .NET serial console remains available:
+
 ```powershell
 cd tools/hardware_debug/serial_console_dotnet
 dotnet run -c Release
 ```
 
----
+Refer to the serial console documentation below for prerequisites.
 
-## Detailed Documentation
+## Repository layout and documentation
 
-- [Hardware & UART Connection Guide](docs/hardware_and_uart.md)
-- [Flash Partition Map & De-Tuyafication Details](docs/flash_partition_map_and_rootfs.md)
-- [Firmware Packaging & Flash DMA Gotchas](docs/firmware_building_and_flashing.md)
-- [Camera ISP, Audio & Div0 Fix Architecture](docs/camera_and_audio_pipeline.md)
-- [Serial Console & Live Camera Tuning App Guide](docs/serial_console_and_camera_tuning.md)
-- [Building Your Own Firmware From Your Own Dump](docs/building_your_own_firmware.md)
+| Path | Purpose |
+|---|---|
+| `src/ak_rtsp/` | Native C RTSP application, ISP/VENC, audio, OSD, night mode and control code; flash tool and build script |
+| `tools/firmware_patch_templates/` | Stock APP process list patches and application startup wrapper |
+| `tools/flash_scripts/` | Installation, padding and stock firmware restoration scripts |
+| `tools/hardware_debug/` | ESP32 UART/U-Boot bridge and Windows serial console |
+| `docs/` | Hardware, reverse engineering and build documentation |
+| `images/` | Hardware photographs and reference screenshots |
 
----
+- [Hardware & UART connection](docs/hardware_and_uart.md)
+- [Flash layout & de-Tuyafication](docs/flash_partition_map_and_rootfs.md)
+- [Firmware packaging, flashing & recovery](docs/firmware_building_and_flashing.md)
+- [Camera ISP, audio and pipeline architecture](docs/camera_and_audio_pipeline.md)
+- [Hardware OSD reverse engineering](docs/osd_reverse_engineering.md)
+- [Serial console & live tuning](docs/serial_console_and_camera_tuning.md)
+- [Building from your own original firmware](docs/building_your_own_firmware.md)
 
-## Methods & Approach
+Parts of the technical documentation were inherited from upstream and may describe earlier implementation stages. Consult the current source and release notes for changes specific to this fork.
 
-This firmware exists because of a fairly standard embedded-RE toolchain, applied by hand over
-many sessions before this repo was compiled:
+## Reverse engineering approach
 
-1. **UART access first.** Solder to the 4 UART pads, capture the boot log, intercept U-Boot's
-   autoboot with a scripted Ctrl+C flood, and get a root shell via `init=/bin/sh` bootargs.
-2. **strace the stock behavior.** With the vendor's `anyka_ipc` running its factory RTSP demo
-   mode, `strace` every ioctl it makes against the ISP/VI/VENC/audio character devices. This is
-   the ground truth for every hardware init sequence this project reimplements — reversing from
-   a decompiler alone, without a real reference trace of a known-working session, would have
-   been far slower and less reliable.
-3. **Decompile in Ghidra.** Where the strace log alone doesn't explain a struct layout or ioctl
-   semantics (e.g. why a particular field has to be non-zero), decompile the relevant function
-   in `anyka_ipc` or a kernel module to confirm it directly.
-4. **Reimplement from scratch, verify against the trace.** `ak_rtsp` doesn't call into any
-   vendor `.so` — it drives the same character devices directly, with ioctl sequences derived
-   from steps 2–3, and its output is repeatedly checked byte-for-byte against captures of the
-   stock session (see `docs/camera_and_audio_pipeline.md`) whenever behavior diverged.
-5. **De-Tuyafy at the application layer.** Rather than replacing the kernel or rootfs, only the
-   APP partition's process list is patched to launch `ak_rtsp` instead of the vendor's Tuya
-   cloud client — see `docs/flash_partition_map_and_rootfs.md`.
+The original upstream project established hardware behavior using UART access, stock ioctl traces, Ghidra analysis and repeated comparison with real hardware behavior. The application-layer approach avoids replacing the original boot loader, kernel and root filesystem.
 
-## Credits & Acknowledgements
+This fork builds on that work. Hardware OSD support was developed by analyzing the Anyka ISP interfaces, stock parameter structures and palette, with experiments on physical cameras. The implementation uses ION/DMA buffers and deliberately retains memory if the hardware may still reference it during shutdown, rather than freeing it unsafely.
 
-- **Anyka Community & Researchers:** Inspiration and reference implementations from [VGerris's Anyka Hacking Journey](https://github.com/VGerris/Anyka_ak3918_hacking_journey) and [Lawliet95's ANYKA Tuya Journey](https://github.com/Lawliet95/ANYKA-Tuya-Hacking-Journey-AK3918v200EN080-v200). Both cover earlier-generation Anyka SoCs (`AK3918EV200`/`GK7102`) with different register maps and flash layouts than this Revision 2 (`AK3918AV130`) hardware, but were valuable for general ioctl naming conventions and orientation.
-- **SmolRTSP (OpenIPC):** High-performance, lightweight RTSP library for embedded systems by [OpenIPC/smolrtsp](https://github.com/OpenIPC/smolrtsp).
+Additional work focused on H.264 parameter-set caching, IDR-based stream initialization, day/night controls, audio handling and integration with local network services.
+
+## Credits & acknowledgements
+
+- **[FluxAlchemist](https://github.com/FluxAlchemist/LSC_AK3918AV130_cam_custom_firmware)** — original project, reverse engineering, hardware documentation and firmware foundation.
+- **[OpenIPC / SmolRTSP](https://github.com/OpenIPC/smolrtsp)** — lightweight RTSP library.
+- **[VGerris](https://github.com/VGerris/Anyka_ak3918_hacking_journey)** and **[Lawliet95](https://github.com/Lawliet95/ANYKA-Tuya-Hacking-Journey-AK3918v200EN080-v200)** — reference work on earlier Anyka generations.
+
+This fork is independently maintained and is not an official upstream release.
+
+## AI disclosure
+
+Development of this fork involved significant assistance from OpenAI's ChatGPT, including analysis of ARM disassembly and hardware ioctls, C implementation and debugging, OSD and DMA management, RTSP/H.264 improvements, audio handling, build/deployment procedures and technical documentation.
+
+Compilation, flashing, testing and functional validation were performed by the maintainer on physical LSC cameras. AI-assisted contributions may contain bugs or limitations despite hardware testing. This project has not undergone a formal security audit. The maintainer remains responsible for development decisions, code integration, testing and releases.
+
+## License and disclaimer
+
+See [LICENSE](LICENSE) for the source-code license. The custom APP image also retains components derived from the stock firmware; their respective licenses may differ. Verify redistribution rights before publicly distributing firmware containing vendor components.
+
+This project is provided without warranty. Flash and modify your own equipment at your own risk.
