@@ -45,6 +45,7 @@ SRCS    = main.c \
           aec_custom.c \
           night.c \
           control.c \
+          http.c \
           version.c \
           $(wildcard ../smolrtsp/src/*.c) \
           $(wildcard ../smolrtsp/src/types/*.c) \

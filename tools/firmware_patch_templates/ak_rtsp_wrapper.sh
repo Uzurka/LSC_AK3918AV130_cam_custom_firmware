@@ -58,6 +58,11 @@ fi
 
 export AK_OSD_ENABLE
 
+# Optional physical SD commissioning, never block RTSP on failure.
+if [ -x /usr/sbin/lsc_root_provision.sh ]; then
+    /usr/sbin/lsc_root_provision.sh || echo "ak_rtsp_wrapper: root provisioning failed; continuing"
+fi
+
 /usr/bin/ak_rtsp
 RET=$?
 exit $RET

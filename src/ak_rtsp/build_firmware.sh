@@ -47,13 +47,17 @@ if [ ! -d "$PATCHED" ]; then
 
     echo "Applying de-Tuyafication patch..."
     rm -f "$PATCHED/bin/anyka_ipc"
-    cp "$TEMPLATES/ak_rtsp_wrapper.sh" "$PATCHED/sbin/ak_rtsp_wrapper.sh"
-    chmod +x "$PATCHED/sbin/ak_rtsp_wrapper.sh"
     cp "$TEMPLATES/_ht_process.ini" "$PATCHED/local/_ht_process.ini"
 else
-    echo "app_patched/ already exists, re-using it (edit it directly if you need" \
-         "to change anything besides the ak_rtsp binary)."
+    echo "app_patched/ already exists, re-using it."
 fi
+
+echo "Updating firmware-managed scripts..."
+install -m 0755 "$TEMPLATES/ak_rtsp_wrapper.sh" \
+    "$PATCHED/sbin/ak_rtsp_wrapper.sh"
+
+install -m 0755 "$TEMPLATES/lsc_root_provision.sh" \
+    "$PATCHED/sbin/lsc_root_provision.sh"
 
 echo "Copying freshly built ak_rtsp binary into app_patched/bin/..."
 cp "$BINARY" "$PATCHED/bin/ak_rtsp"

@@ -15,6 +15,7 @@
 #include "night.h"
 #include "isp.h"
 #include "control.h"
+#include "http.h"
 #include "audio.h"
 
 #define CONTROL_PORT 8091
@@ -119,6 +120,16 @@ static int night_mode_parse(const char *s, night_override_t *out)
     return -1;
 }
 
+static void reply_night_hw_exp(int fd)
+{
+    int lum;
+    uint32_t hw_exp, hw_sgain, hw_isp;
+    if (ae_get_last_stats(&lum, &hw_exp, &hw_sgain, &hw_isp) == 0)
+        reply(fd, "night.hw_exp=%u", hw_exp);
+    else
+        reply(fd, "night.hw_exp=unavailable");
+}
+
 static void do_list(int fd)
 {
     ae_tuning_t    a; ae_get_tuning(&a);
@@ -131,7 +142,11 @@ static void do_list(int fd)
     reply(fd, "ae.enabled=%d",            a.enabled);
     reply(fd, "night.mode=%s",            night_mode_name(n.override));
     reply(fd, "night.state=%s",           night_is_night() ? "night" : "day");
+    reply(fd, "night.auto_state=%s",      night_auto_is_night() ? "night" : "day");
+    reply(fd, "night.release_on_light=%d", n.release_on_light);
+    reply_night_hw_exp(fd);
     reply(fd, "night.trigger_hw_exp=%u",  n.trigger_hw_exp);
+    reply(fd, "night.forced_night_hw_exp=%u", n.forced_night_hw_exp);
     reply(fd, "night.day_hw_exp=%u",      n.day_hw_exp);
     reply(fd, "night.confirm_samples=%d", n.confirm_samples);
     reply(fd, "night.lock_ms=%d",         n.lock_ms);
@@ -170,7 +185,11 @@ static void do_get(int fd, const char *param)
     else if (!strcmp(param, "ae.enabled"))            reply(fd, "ae.enabled=%d", a.enabled);
     else if (!strcmp(param, "night.mode"))            reply(fd, "night.mode=%s", night_mode_name(n.override));
     else if (!strcmp(param, "night.state"))           reply(fd, "night.state=%s", night_is_night() ? "night" : "day");
+    else if (!strcmp(param, "night.auto_state"))      reply(fd, "night.auto_state=%s", night_auto_is_night() ? "night" : "day");
+    else if (!strcmp(param, "night.release_on_light")) reply(fd, "night.release_on_light=%d", n.release_on_light);
+    else if (!strcmp(param, "night.hw_exp"))          reply_night_hw_exp(fd);
     else if (!strcmp(param, "night.trigger_hw_exp"))  reply(fd, "night.trigger_hw_exp=%u", n.trigger_hw_exp);
+    else if (!strcmp(param, "night.forced_night_hw_exp")) reply(fd, "night.forced_night_hw_exp=%u", n.forced_night_hw_exp);
     else if (!strcmp(param, "night.day_hw_exp"))      reply(fd, "night.day_hw_exp=%u", n.day_hw_exp);
     else if (!strcmp(param, "night.confirm_samples")) reply(fd, "night.confirm_samples=%d", n.confirm_samples);
     else if (!strcmp(param, "night.lock_ms"))         reply(fd, "night.lock_ms=%d", n.lock_ms);
@@ -225,24 +244,45 @@ static void do_set(int fd, const char *param, const char *value)
             reply(fd, "ERR invalid night.mode value %s (want auto|day|night)", value);
             return;
         }
-        n.override = m;
-        night_set_tuning(&n);
+        night_set_override(m);
         reply(fd, "OK night.mode=%s", night_mode_name(m));
+    } else if (!strcmp(param, "night.release_on_light")) {
+        if (strcmp(value, "0") && strcmp(value, "1")) {
+            reply(fd, "ERR night.release_on_light must be 0 or 1");
+            return;
+        }
+        n.release_on_light = value[0] == '1';
+        night_set_parameters(&n);
+        reply(fd, "OK night.release_on_light=%d", n.release_on_light);
+    } else if (!strcmp(param, "night.auto_state") || !strcmp(param, "night.hw_exp")) {
+        reply(fd, "ERR %s is read-only", param);
+    } else if (!strcmp(param, "night.forced_night_hw_exp")) {
+        char *end;
+        errno = 0;
+        unsigned long long v = strtoull(value, &end, 10);
+        if (value[0] < '0' || value[0] > '9' || *end ||
+            errno == ERANGE || v == 0 || v > UINT32_MAX) {
+            reply(fd, "ERR night.forced_night_hw_exp must be a positive uint32");
+            return;
+        }
+        n.forced_night_hw_exp = (uint32_t)v;
+        night_set_parameters(&n);
+        reply(fd, "OK night.forced_night_hw_exp=%u", n.forced_night_hw_exp);
     } else if (!strcmp(param, "night.trigger_hw_exp")) {
         n.trigger_hw_exp = (uint32_t)strtoul(value, NULL, 10);
-        night_set_tuning(&n);
+        night_set_parameters(&n);
         reply(fd, "OK night.trigger_hw_exp=%u", n.trigger_hw_exp);
     } else if (!strcmp(param, "night.day_hw_exp")) {
         n.day_hw_exp = (uint32_t)strtoul(value, NULL, 10);
-        night_set_tuning(&n);
+        night_set_parameters(&n);
         reply(fd, "OK night.day_hw_exp=%u", n.day_hw_exp);
     } else if (!strcmp(param, "night.confirm_samples")) {
         n.confirm_samples = atoi(value);
-        night_set_tuning(&n);
+        night_set_parameters(&n);
         reply(fd, "OK night.confirm_samples=%d", n.confirm_samples);
     } else if (!strcmp(param, "night.lock_ms")) {
         n.lock_ms = atoi(value);
-        night_set_tuning(&n);
+        night_set_parameters(&n);
         reply(fd, "OK night.lock_ms=%d", n.lock_ms);
     } else if (!strcmp(param, "isp.saturation")) {
         int v = atoi(value);
@@ -420,11 +460,15 @@ int control_start(void)
         g_control_running = 0;
         return -1;
     }
+    /* Optional HTTP API is independent of the existing TCP tuning loop. */
+    if (http_start() != 0)
+        fprintf(stderr, "[control] HTTP API unavailable, continuing without it\n");
     return 0;
 }
 
 void control_stop(void)
 {
+    http_stop();
     g_control_running = 0;
     if (g_server_fd >= 0) {
         shutdown(g_server_fd, SHUT_RDWR);
