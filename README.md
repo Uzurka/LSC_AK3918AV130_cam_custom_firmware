@@ -1,6 +1,6 @@
 # LSC Smart Connect — Custom Firmware (AK3918AV130)
 
-[![Release](https://img.shields.io/badge/release-v1.0.0-blue)](https://git.uzurka.fr/uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/tag/v1.0.0)
+[![Release](https://img.shields.io/badge/release-v1.3.0-blue)](https://git.uzurka.fr/uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/tag/v1.3.0)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![SoC](https://img.shields.io/badge/SoC-Anyka%20AK3918AV130-orange.svg)]()
 [![Video](https://img.shields.io/badge/video-1080p%20H.264-green.svg)]()
@@ -14,7 +14,7 @@ This repository is an independently maintained fork of [FluxAlchemist's original
 
 ![Camera front and PCB](images/1.jpg)
 
-**Latest release:** [v1.0.0 — First stable release](https://git.uzurka.fr/uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/tag/v1.0.0)
+**Latest release:** [v1.3.0 — Wi-Fi signal OSD](https://git.uzurka.fr/uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/tag/v1.3.0)
 
 ## Features
 
@@ -23,12 +23,13 @@ This repository is an independently maintained fork of [FluxAlchemist's original
 | Local streaming | Native RTSP server on TCP port 554, with no Tuya cloud dependency |
 | Video | Hardware-encoded 1920 × 1080 H.264, VBR+ rate control |
 | H.264 compatibility | Cached SPS/PPS in SDP and stream initialization on IDR frames |
-| Hardware OSD | Transparent date/time overlay, refreshed every second using triple-buffered DMA |
+| Hardware OSD | Transparent date/time and Wi-Fi signal overlay, refreshed every second using triple-buffered DMA |
 | Time synchronization | Configurable NTP server and POSIX timezone |
-| Night vision | Automatic day/night switching, manual override and 5-second switching cooldown |
+| Night vision | Automatic day/night switching, manual override, optional return to automatic mode on light changes and 5-second switching cooldown |
 | Audio | 8 kHz mono linear PCM capture and G.711 RTSP speaker backchannel |
 | Intercom | Bidirectional audio with half-duplex echo suppression enabled by default |
 | Tuning | Local TCP interface (port 8091) for ISP, exposure, night mode and audio controls |
+| HTTP API | Optional bearer-token authenticated night-vision API for Home Assistant |
 | Integrations | Frigate, go2rtc, Home Assistant and RTSP-compatible clients |
 | Deployment | Chunked 4 KiB MTD flash writer with immediate read-back verification and retry |
 
@@ -130,24 +131,26 @@ Both checksums and the size must match. These are **stock firmware checksums**, 
 
 If the stock dump differs, stop. Investigate the differences and consider [building from your own dump](docs/building_your_own_firmware.md) rather than flashing the supplied image. A matching checksum is necessary for this prebuilt image but does not by itself establish full hardware compatibility.
 
+For upgrades from an earlier release of this fork, use the original stock APP backup for this comparison, not the currently installed custom APP image. Preserve your existing CONFIG backup. The release writes only the APP partition; existing settings in `/etc/config` are retained.
+
 ## Installation
 
 ### 1. Download and verify the release
 
-Download the two assets from [v1.0.0](https://git.uzurka.fr/uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/tag/v1.0.0):
+Download the two assets from [v1.3.0](https://git.uzurka.fr/uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/tag/v1.3.0):
 
-- `ak_rtsp_firmware_v1.0.0.squashfs`
-- `ak_rtsp_firmware_v1.0.0.squashfs.sha256`
+- `ak_rtsp_firmware_v1.3.0.squashfs`
+- `ak_rtsp_firmware_v1.3.0.squashfs.sha256`
 
 On your PC, in the download directory:
 
 ```bash
-sha256sum -c ak_rtsp_firmware_v1.0.0.squashfs.sha256
-stat -c '%s bytes' ak_rtsp_firmware_v1.0.0.squashfs
-md5sum ak_rtsp_firmware_v1.0.0.squashfs
+sha256sum -c ak_rtsp_firmware_v1.3.0.squashfs.sha256
+stat -c '%s bytes' ak_rtsp_firmware_v1.3.0.squashfs
+md5sum ak_rtsp_firmware_v1.3.0.squashfs
 ```
 
-The SHA-256 verification must report `OK`; the image must be exactly 5,242,880 bytes. The MD5 of the v1.0.0 release image is `bd6f58af1753c8a09214614d7f417bd7`.
+The SHA-256 verification must report `OK`; the image must be exactly 5,242,880 bytes. Record the MD5 printed on your PC to compare with the transferred file on the camera.
 
 ### 2. Prepare the microSD card
 
@@ -163,14 +166,14 @@ On the authorized camera shell, with the SD card mounted at `/mnt`:
 ls -l /dev/mtd7
 cat /proc/mtd
 chmod +x /mnt/flash_tool
-md5sum /mnt/ak_rtsp_firmware_v1.0.0.squashfs
-stat -c '%s bytes' /mnt/ak_rtsp_firmware_v1.0.0.squashfs
+md5sum /mnt/ak_rtsp_firmware_v1.3.0.squashfs
+stat -c '%s bytes' /mnt/ak_rtsp_firmware_v1.3.0.squashfs
 ```
 
 Confirm the image MD5 and size against the values above. Confirm that `/dev/mtd7` is the character device for the APP partition. Verify that the recovery tools and original backup are available before continuing.
 
 ```sh
-/mnt/flash_tool /mnt/ak_rtsp_firmware_v1.0.0.squashfs /dev/mtd7
+/mnt/flash_tool /mnt/ak_rtsp_firmware_v1.3.0.squashfs /dev/mtd7
 echo "Exit code: $?"
 ```
 
@@ -191,7 +194,7 @@ date
 ps | grep '[n]tpd'
 ```
 
-The v1.0.0 `ak_rtsp` binary has MD5 `d8ccf4d2f54f5fc1b44a7132d4aaefe9`.
+To verify the installed binary, compare its checksum with the MD5 of `bin/ak_rtsp` extracted from the verified release image.
 
 Allow time for network initialization and NTP synchronization. Use the RTSP and tuning interfaces below to check video, audio, OSD and day/night behavior.
 
@@ -215,7 +218,9 @@ Use a restreamer such as go2rtc for multiple consumers instead of assuming that 
 
 ## OSD and time configuration
 
-The firmware wrapper enables the hardware OSD at boot. It draws a transparent timestamp overlay directly through the Anyka ISP and refreshes the seconds dynamically.
+The firmware wrapper enables the hardware OSD at boot. It draws the overlay directly through the Anyka ISP before hardware H.264 encoding, without software video transcoding.
+
+Since v1.3.0, the default layout displays the date and time, four Wi-Fi quality bars, a percentage and RSSI in dBm on one line. The timestamp is refreshed once per second; signal information is read from the `wlan0` entry in `/proc/net/wireless` at most once every five seconds. The percentage is the driver's link-quality value normalized from 0–70 to 0–100%, not the RSSI converted to a percentage or a measure of throughput. Unavailable readings are shown as placeholders (hollow bars, `--%` and `--dBm` in the combined mode).
 
 The optional persistent configuration files are:
 
@@ -223,13 +228,40 @@ The optional persistent configuration files are:
 |---|---|---|
 | `/etc/config/TZ` | POSIX timezone string | `CET-1CEST,M3.5.0/2,M10.5.0/3` |
 | `/etc/config/ntp.conf` | NTP settings | `NTP_ENABLED=1` and `NTP_SERVER=192.168.1.1` on separate lines |
-| `/etc/config/osd.conf` | OSD enable/disable | `AK_OSD_ENABLE=1` or `AK_OSD_ENABLE=0` |
+| `/etc/config/osd.conf` | OSD enable, Wi-Fi format and layout | See the configuration below |
 
 A reachable local NTP server is recommended for an isolated camera network. The wrapper defaults to `pool.ntp.org` if no NTP server is specified. The default timezone is Central European time with daylight saving.
 
-Configuration is read at application startup. Keep shell configuration files trusted: the wrapper sources the NTP and OSD configuration. The camera may boot with an incorrect date until NTP synchronizes.
+### Wi-Fi overlay configuration
+
+The following settings are the firmware defaults. They can be overridden in `/etc/config/osd.conf` on the camera:
+
+```sh
+AK_OSD_ENABLE=1
+AK_OSD_WIFI_FORMAT=all
+AK_OSD_WIFI_LAYOUT=wide
+```
+
+| `AK_OSD_WIFI_FORMAT` | Display |
+|---|---|
+| `all` (default) | Four bars, percentage and dBm |
+| `bars` | Four Wi-Fi quality bars |
+| `percent` | Link quality as a percentage |
+| `dbm` | Signal level in dBm |
+| `off` | Original timestamp only |
+
+| `AK_OSD_WIFI_LAYOUT` | Geometry |
+|---|---|
+| `wide` (default) | 512 × 32 pixels when Wi-Fi is enabled; single-line combined mode |
+| `compact` | 320 × 32 pixels; combined mode uses two smaller rows |
+
+With Wi-Fi disabled, the original 320 × 32 region is used regardless of the layout. The wide region uses 24 KiB of triple-buffered DMA memory compared with 15 KiB for the compact region. If the wide layout is not suitable for your camera, select `compact`; `off` restores the timestamp-only overlay. To disable the OSD entirely, set `AK_OSD_ENABLE=0`.
+
+Configuration is read at application startup: restart the camera after changing the file. Existing explicit settings are preserved on an APP upgrade and take priority over the new defaults. Keep shell configuration files trusted: the wrapper sources the NTP and OSD configuration. The timestamp is hidden until the system clock is valid.
 
 See [OSD reverse engineering notes](docs/osd_reverse_engineering.md) for the hardware implementation and DMA safety considerations.
+
+The firmware also supports explicit root-account commissioning via a physical SD provisioning file, introduced in the previous release. An ordinary APP upgrade does not reset the root password. Do not leave a provisioning file containing credentials on the SD card after commissioning.
 
 ## Live tuning and night vision
 
@@ -249,19 +281,47 @@ printf 'SET night.mode day\n'   | timeout 3 nc 192.168.1.50 8091
 printf 'SET night.mode auto\n'  | timeout 3 nc 192.168.1.50 8091
 ```
 
-`night.state` reports the actual active day/night state; `night.mode` reports the requested operating mode. For home automation, explicitly restore `auto` after a temporary override (for example with an automation timer). Automatic return after a manual override is not implied by the firmware's 5-second anti-flap cooldown.
+`night.state` reports the actual active day/night state; `night.mode` reports the requested operating mode. For home automation, explicitly restore `auto` after a temporary override (for example with an automation timer), or enable the optional light-change release policy. The 5-second anti-flap cooldown is not an override timer.
 
-Relevant v1.0.0 defaults:
+To persist the optional light-change policy, configure `/etc/config/night.conf` before restarting the camera:
+
+```ini
+night.release_on_light=1
+night.forced_night_hw_exp=1000
+```
+
+The policy is disabled by default. Thresholds may need adjustment for the scene; a forced night mode uses a separate threshold because infrared illumination changes exposure readings. Manual mode remains runtime-only.
+
+Relevant defaults:
 
 | Setting | Default |
 |---|---|
 | `night.lock_ms` | 5000 |
+| `night.release_on_light` | 0 (manual override is retained) |
+| `night.forced_night_hw_exp` | 1000 |
 | `talk.duplex` | 0 (half-duplex) |
 | `venc.minqp` | 28 (read-only) |
 | `venc.maxqp` | 43 (read-only) |
 | VBR+ maximum bitrate | 1536 kbps |
 
-Live tuning changes are not assumed persistent. The control socket can stay open to stream logs after sending a reply, so a netcat timeout does not necessarily mean the command failed. Inspect the returned response.
+Live tuning changes are runtime-only; use the supported persistent configuration files for startup settings. The control socket can stay open to stream logs after sending a reply, so a netcat timeout does not necessarily mean the command failed. Inspect the returned response.
+
+### Local HTTP API
+
+The optional API provides a Home Assistant-friendly alternative to the TCP tuning socket. To enable it with automatic token generation, use `/etc/config/http.conf`:
+
+```ini
+enabled=1
+port=8080
+```
+
+On startup, a token is generated if needed and stored in `/etc/config/http.token`. Keep this token private; restart does not replace an existing valid token.
+
+- `GET /api/night` reads the requested mode, actual state and tuning status.
+- `POST /api/night` accepts a JSON body such as `{"mode":"auto"}`.
+- Both require the `Authorization: Bearer <token>` header.
+
+The API uses plain HTTP, not HTTPS. Keep it confined to trusted network paths; do not expose it directly to the Internet. The original TCP tuning interface remains available independently.
 
 ## Frigate and go2rtc
 
@@ -367,7 +427,7 @@ Restrict the camera's management ports to trusted hosts. Allow only the minimum 
 - Other hardware revisions, firmware versions and long-term operation across all conditions are not exhaustively tested.
 - This is not a formally security-audited firmware or a complete open replacement of all vendor boot components. Do not expose its services publicly.
 
-The upstream project provides illustrative image comparisons (these are historical examples, not new benchmarks of v1.0.0):
+The upstream project provides illustrative image comparisons (these are historical examples, not benchmarks of the current release):
 
 | Scene | Stock Tuya | Custom firmware (upstream) |
 |---|:---:|:---:|
@@ -415,31 +475,25 @@ zig cc -target arm-linux-musleabi -mcpu=arm926ej_s -static -O2 flash_tool.c -o f
 
 Follow [Building Your Own Firmware From Your Own Dump](docs/building_your_own_firmware.md) to prepare the original extracted APP filesystem. Do not use another camera's unrelated stock filesystem.
 
-From `src/ak_rtsp/` inside WSL, refresh the wrapper in an already-existing patched tree before rebuilding:
+From `src/ak_rtsp/` inside WSL:
 
 ```bash
-if [ -d app_patched/sbin ]; then
-    cp ../../tools/firmware_patch_templates/ak_rtsp_wrapper.sh \
-        app_patched/sbin/ak_rtsp_wrapper.sh
-    chmod +x app_patched/sbin/ak_rtsp_wrapper.sh
-fi
-
 bash build_firmware.sh
 ```
 
-The build script reuses an existing `app_patched/` directory, so changes to firmware patch templates and other files must be synchronized deliberately. Verify that it contains the intended files derived from your stock dump.
+The build script reuses an existing `app_patched/` directory and refreshes the firmware-managed scripts and compiled binary. Verify that it contains the intended files derived from your stock dump. Do not include stock partition dumps, credentials or per-camera configuration in source commits.
 
 Check the produced image before any flash:
 
 ```bash
-FW=$(ls -t ak_rtsp_firmware_*.squashfs | head -n1)
+FW=$(ls -t ak_rtsp_firmware_????????_??????.squashfs | head -n1)
 echo "$FW"
 stat -c '%s bytes' "$FW"
 sha256sum "$FW"
 unsquashfs -cat "$FW" bin/ak_rtsp | md5sum
 md5sum ak_rtsp
 unsquashfs -cat "$FW" sbin/ak_rtsp_wrapper.sh |
-    grep -E 'AK_OSD_ENABLE|ntpd|TZ='
+    grep -E 'AK_OSD_(ENABLE|WIFI_FORMAT|WIFI_LAYOUT)|ntpd|TZ='
 ```
 
 The image must be exactly 5 MiB, the embedded binary must match the freshly compiled binary, and the wrapper must contain the intended OSD and NTP configuration.

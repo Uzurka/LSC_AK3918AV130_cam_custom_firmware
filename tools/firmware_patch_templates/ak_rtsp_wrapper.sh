@@ -51,12 +51,14 @@ fi
 
 # --- Hardware timestamp ---
 AK_OSD_ENABLE=1
+AK_OSD_WIFI_FORMAT=all
+AK_OSD_WIFI_LAYOUT=wide
 
 if [ -f /etc/config/osd.conf ]; then
     . /etc/config/osd.conf
 fi
 
-export AK_OSD_ENABLE
+export AK_OSD_ENABLE AK_OSD_WIFI_FORMAT AK_OSD_WIFI_LAYOUT
 
 # Optional physical SD commissioning, never block RTSP on failure.
 if [ -x /usr/sbin/lsc_root_provision.sh ]; then

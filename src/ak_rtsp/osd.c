@@ -16,8 +16,12 @@
 
 #define DEV_ION "/dev/ion"
 
-/* OSD Geometry for timestamp */
-#define OSD_WIDTH          320
+/* Geometry is selected before ION allocation and stays fixed until release.
+ * Wide is the default when Wi-Fi is enabled; compact remains available. */
+#define OSD_WIDTH_COMPACT  320
+#define OSD_WIDTH_WIDE     512
+static int g_osd_width = OSD_WIDTH_COMPACT;
+#define OSD_WIDTH          g_osd_width
 #define OSD_HEIGHT          32
 #define OSD_POS_X           32
 #define OSD_POS_Y           32
@@ -31,10 +35,12 @@
  */
 #define OSD_ALPHA_GLOBAL    2
 
-/* Pitch = 320 * 4 / 8 = 160 bytes per line */
-#define OSD_LINE_PITCH     ((OSD_WIDTH * 4) / 8)
-#define OSD_SLICE_SIZE     (OSD_LINE_PITCH * OSD_HEIGHT)   /* 5120 bytes */
-#define OSD_TOTAL_SIZE     (OSD_SLICE_SIZE * 3)            /* 15360 bytes (triple buffer) */
+/* Compact: pitch=160, slice=5120, total=15360.
+ * Wide:    pitch=256, slice=8192, total=24576.
+ * Both use the same validated 4-bpp, three-slice layout. */
+#define OSD_LINE_PITCH     ((uint32_t)(OSD_WIDTH * 4 / 8))
+#define OSD_SLICE_SIZE     (OSD_LINE_PITCH * OSD_HEIGHT)
+#define OSD_TOTAL_SIZE     (OSD_SLICE_SIZE * 3)
 
 /* Palette indices */
 #define COLOR_IDX_TRANSPARENT  0
@@ -99,8 +105,113 @@ static int osd_dma_sync(int fd, uint32_t offset, uint32_t len)
  *   White (2, 2) = (2 << 4) | 2 = 0x22
  */
 
+/*
+ * Wi-Fi is sampled at most once per 5 seconds, in the existing OSD tick.
+ * On the supported wlan0 driver, Wireless Extensions reports quality /70
+ * and signal level in dBm. The noise value is not usable on this driver.
+ * All indicators are enabled by default; off preserves the original overlay.
+ */
+#define OSD_WIFI_POLL_MS 5000
+#define OSD_WIFI_QUALITY_MAX 70
+
+enum osd_wifi_format {
+    OSD_WIFI_OFF, OSD_WIFI_BARS, OSD_WIFI_PERCENT, OSD_WIFI_DBM, OSD_WIFI_ALL
+};
+
+static enum osd_wifi_format g_wifi_format = OSD_WIFI_OFF;
+static long long g_wifi_last_poll = -1;
+static int g_wifi_quality = -1;
+static int g_wifi_dbm = 0;
+
+static int osd_wifi_parse_number(const char *token, int min, int max,
+                                 int *value)
+{
+    char *end;
+    errno = 0;
+    long n = strtol(token, &end, 10);
+    /* /proc/net/wireless adds a trailing '.' for updated measurements. */
+    if (errno || end == token ||
+        (*end && !(end[0] == '.' && end[1] == '\0')) ||
+        n < min || n > max)
+        return -1;
+
+    *value = (int)n;
+    return 0;
+}
+
+static int osd_wifi_parse_line(const char *line, int *quality, int *dbm)
+{
+    char iface[16], quality_str[16], level_str[16];
+    int q, rssi;
+
+    if (sscanf(line, " %15s %*s %15s %15s",
+               iface, quality_str, level_str) != 3 ||
+        strcmp(iface, "wlan0:") != 0 ||
+        osd_wifi_parse_number(quality_str, 0, OSD_WIFI_QUALITY_MAX, &q) != 0 ||
+        osd_wifi_parse_number(level_str, -127, -1, &rssi) != 0)
+        return -1;
+
+    *quality = q;
+    *dbm = rssi;
+    return 0;
+}
+
+static void osd_wifi_refresh(long long now)
+{
+    if (g_wifi_format == OSD_WIFI_OFF)
+        return;
+    if (g_wifi_last_poll >= 0 && now >= g_wifi_last_poll &&
+        now - g_wifi_last_poll < OSD_WIFI_POLL_MS)
+        return;
+
+    g_wifi_last_poll = now;
+    /* Do not keep displaying stale signal data on a failed read. */
+    g_wifi_quality = -1;
+    g_wifi_dbm = 0;
+
+    FILE *f = fopen("/proc/net/wireless", "r");
+    if (!f)
+        return;
+
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        if (osd_wifi_parse_line(line, &g_wifi_quality, &g_wifi_dbm) == 0)
+            break;
+    }
+    fclose(f);
+}
+
+static enum osd_wifi_format osd_wifi_format_from_env(const char *format)
+{
+    if (!format)
+        return OSD_WIFI_ALL;
+    if (!strcmp(format, "off"))
+        return OSD_WIFI_OFF;
+    if (!strcmp(format, "bars"))
+        return OSD_WIFI_BARS;
+    if (!strcmp(format, "percent"))
+        return OSD_WIFI_PERCENT;
+    if (!strcmp(format, "dbm"))
+        return OSD_WIFI_DBM;
+    if (!strcmp(format, "all"))
+        return OSD_WIFI_ALL;
+    fprintf(stderr, "[ak_osd] Unknown AK_OSD_WIFI_FORMAT; Wi-Fi overlay disabled\n");
+    return OSD_WIFI_OFF;
+}
+
+static int osd_width_from_env(const char *layout, enum osd_wifi_format format)
+{
+    if (layout && !strcmp(layout, "compact"))
+        return OSD_WIDTH_COMPACT;
+    if (!layout || !strcmp(layout, "wide"))
+        return format == OSD_WIFI_OFF ? OSD_WIDTH_COMPACT : OSD_WIDTH_WIDE;
+
+    fprintf(stderr, "[ak_osd] Unknown AK_OSD_WIFI_LAYOUT; using compact\n");
+    return OSD_WIDTH_COMPACT;
+}
+
 /* Compact 5x7 bitmap font, scaled to 10x28 pixels. */
-static const uint8_t osd_font[13][7] = {
+static const uint8_t osd_font[][7] = {
     {14,17,19,21,25,17,14}, /* 0 */
     {4,12,4,4,4,4,14},     /* 1 */
     {14,17,1,2,4,8,31},    /* 2 */
@@ -113,7 +224,12 @@ static const uint8_t osd_font[13][7] = {
     {14,17,17,15,1,1,14},  /* 9 */
     {1,1,2,4,8,16,16},     /* / */
     {0,4,4,0,4,4,0},      /* : */
-    {0,0,0,0,0,0,0}       /* space */
+    {0,0,0,0,0,0,0},      /* space */
+    {0,0,0,31,0,0,0},     /* - */
+    {25,26,4,8,19,3,0},   /* % */
+    {1,1,15,17,17,17,15}, /* d */
+    {30,17,17,30,17,17,30}, /* B */
+    {0,0,26,21,21,21,21}  /* m */
 };
 
 static struct ak_osd_ctrl_req g_osd_ctrl;
@@ -127,6 +243,11 @@ static unsigned osd_glyph(char c)
         return (unsigned)(c - '0');
     if (c == '/') return 10;
     if (c == ':') return 11;
+    if (c == '-') return 13;
+    if (c == '%') return 14;
+    if (c == 'd') return 15;
+    if (c == 'B') return 16;
+    if (c == 'm') return 17;
     return 12;
 }
 
@@ -145,35 +266,18 @@ static void osd_put_pixel(uint8_t *slice, int x, int y,
         *p = (*p & 0x0f) | ((color & 0x0f) << 4);
 }
 
-static void osd_draw_timestamp(uint8_t *slice)
+/* Preserve the original timestamp's font, scaling and two-pass compositing. */
+static void osd_draw_text_scaled(uint8_t *slice, const char *text, int x0,
+                                 int pitch, int limit, int y0, int scale_y)
 {
-    memset(slice, 0, OSD_SLICE_SIZE);
-
-    uint32_t now = ak_real_sec();
-
-    /* Hide timestamp until the system clock is valid. */
-    if (now < 1735689600U)
-        return;
-
-    time_t epoch = (time_t)now;
-    struct tm tm_local;
-    char stamp[32];
-
-    if (!localtime_r(&epoch, &tm_local))
-        return;
-
-    if (!strftime(stamp, sizeof(stamp),
-                  "%d/%m/%Y %H:%M:%S", &tm_local))
-        return;
-
     /*
      * Two rendering passes:
      *   0: black outline
      *   1: white glyph
      */
     for (int pass = 0; pass < 2; pass++) {
-        for (int i = 0; stamp[i] && i < 19; i++) {
-            unsigned glyph = osd_glyph(stamp[i]);
+        for (int i = 0; text[i] && i < limit; i++) {
+            unsigned glyph = osd_glyph(text[i]);
 
             for (int gy = 0; gy < 7; gy++) {
                 for (int gx = 0; gx < 5; gx++) {
@@ -181,10 +285,10 @@ static void osd_draw_timestamp(uint8_t *slice)
                           (1U << (4 - gx))))
                         continue;
 
-                    for (int sy = 0; sy < 4; sy++) {
+                    for (int sy = 0; sy < scale_y; sy++) {
                         for (int sx = 0; sx < 2; sx++) {
-                            int x = 8 + i * 16 + gx * 2 + sx;
-                            int y = 2 + gy * 4 + sy;
+                            int x = x0 + i * pitch + gx * 2 + sx;
+                            int y = y0 + gy * scale_y + sy;
 
                             if (pass == 0) {
                                 for (int dy = -1; dy <= 1; dy++)
@@ -204,6 +308,143 @@ static void osd_draw_timestamp(uint8_t *slice)
     }
 }
 
+static void osd_draw_text(uint8_t *slice, const char *text, int x0,
+                          int pitch, int limit)
+{
+    osd_draw_text_scaled(slice, text, x0, pitch, limit, 2, 4);
+}
+
+static void osd_draw_timestamp(uint8_t *slice)
+{
+    uint32_t now = ak_real_sec();
+
+    /* Hide timestamp until the system clock is valid. */
+    if (now < 1735689600U)
+        return;
+
+    time_t epoch = (time_t)now;
+    struct tm tm_local;
+    char stamp[32];
+
+    if (!localtime_r(&epoch, &tm_local))
+        return;
+
+    if (!strftime(stamp, sizeof(stamp),
+                  "%d/%m/%Y %H:%M:%S", &tm_local))
+        return;
+
+    if (OSD_WIDTH == OSD_WIDTH_WIDE || g_wifi_format == OSD_WIFI_OFF)
+        osd_draw_text(slice, stamp, 8, 16, 19);
+    else if (g_wifi_format == OSD_WIFI_ALL)
+        osd_draw_text_scaled(slice, stamp, 8, 16, 19, 1, 2);
+    else
+        osd_draw_text(slice, stamp, 4,
+                      g_wifi_format == OSD_WIFI_DBM ? 12 : 13, 19);
+}
+
+static void osd_draw_wifi_bars_at(uint8_t *slice, int bars, int left,
+                                  int pitch, int width, int bottom,
+                                  int min_height, int height_step)
+{
+    for (int i = 0; i < 4; i++) {
+        const int x0 = left + pitch * i;
+        const int height = min_height + height_step * i;
+        const int y0 = bottom - height;
+
+        for (int y = y0 - 1; y <= bottom; y++) {
+            for (int x = x0 - 1; x <= x0 + width; x++) {
+                int outer = x == x0 - 1 || x == x0 + width ||
+                            y == y0 - 1 || y == bottom;
+                int edge = x == x0 || x == x0 + width - 1 ||
+                           y == y0 || y == bottom - 1;
+                if (outer)
+                    osd_put_pixel(slice, x, y, COLOR_IDX_BLACK);
+                else if (i < bars || edge)
+                    osd_put_pixel(slice, x, y, COLOR_IDX_WHITE);
+            }
+        }
+    }
+}
+
+static void osd_draw_wifi_bars(uint8_t *slice, int bars)
+{
+    osd_draw_wifi_bars_at(slice, bars,
+                          OSD_WIDTH == OSD_WIDTH_WIDE ? 320 : 265,
+                          13, 9, 29, 7, 6);
+}
+
+static int osd_wifi_percent(int quality)
+{
+    return (quality * 100 + OSD_WIFI_QUALITY_MAX / 2) / OSD_WIFI_QUALITY_MAX;
+}
+
+/* Compact: two 14px text rows. Wide: original 28px timestamp and
+ * Wi-Fi on the same row, with fixed slots to prevent value-dependent shifts. */
+static void osd_draw_wifi_all(uint8_t *slice)
+{
+    char percent_label[16];
+    char dbm_label[16];
+    int bars = 0;
+
+    if (g_wifi_quality < 0) {
+        strcpy(percent_label, "--%");
+        strcpy(dbm_label, "--dBm");
+    } else {
+        int percent = osd_wifi_percent(g_wifi_quality);
+        bars = (percent + 24) / 25;
+        snprintf(percent_label, sizeof(percent_label), "%d%%", percent);
+        snprintf(dbm_label, sizeof(dbm_label), "%ddBm", g_wifi_dbm);
+    }
+
+    /* Missing measurements use hollow bars and explicit placeholders. */
+    if (OSD_WIDTH == OSD_WIDTH_WIDE) {
+        osd_draw_wifi_bars_at(slice, bars, 320, 12, 9, 29, 7, 6);
+        osd_draw_text(slice, percent_label, 373, 12, 4);
+        osd_draw_text(slice, dbm_label, 428, 12, 7);
+    } else {
+        osd_draw_wifi_bars_at(slice, bars, 8, 9, 6, 30, 4, 3);
+        osd_draw_text_scaled(slice, percent_label, 53, 14, 4, 17, 2);
+        osd_draw_text_scaled(slice, dbm_label, 123, 14, 7, 17, 2);
+    }
+}
+
+static void osd_draw_wifi(uint8_t *slice)
+{
+    if (g_wifi_format == OSD_WIFI_OFF)
+        return;
+    if (g_wifi_format == OSD_WIFI_ALL) {
+        osd_draw_wifi_all(slice);
+        return;
+    }
+
+    char label[16];
+
+    if (g_wifi_quality < 0) {
+        strcpy(label, "--");
+    } else if (g_wifi_format == OSD_WIFI_BARS) {
+        int percent = osd_wifi_percent(g_wifi_quality);
+        osd_draw_wifi_bars(slice, (percent + 24) / 25);
+        return;
+    } else if (g_wifi_format == OSD_WIFI_PERCENT) {
+        snprintf(label, sizeof(label), "%d%%",
+                 osd_wifi_percent(g_wifi_quality));
+    } else {
+        snprintf(label, sizeof(label), "%ddBm", g_wifi_dbm);
+    }
+
+    /* Compact keeps its old alignment; wide starts after the timestamp. */
+    int count = (int)strlen(label);
+    int x0 = OSD_WIDTH == OSD_WIDTH_WIDE ? 320 : 308 - 12 * (count - 1);
+    osd_draw_text(slice, label, x0, 12, 7);
+}
+
+static void osd_draw_overlay(uint8_t *slice)
+{
+    memset(slice, 0, OSD_SLICE_SIZE);
+    osd_draw_timestamp(slice);
+    osd_draw_wifi(slice);
+}
+
 void osd_tick(void)
 {
     if (!g_osd_hw_active || !g_ion_allocated ||
@@ -218,6 +459,7 @@ void osd_tick(void)
         return;
 
     g_osd_last_tick = now;
+    osd_wifi_refresh(now);
 
     struct ak_osd_buf_req get_req = {0};
 
@@ -250,7 +492,7 @@ void osd_tick(void)
     if (get_req.paddr != g_osd_last_paddr) {
         uint8_t *slice = (uint8_t *)g_osd_vaddr + poff;
 
-        osd_draw_timestamp(slice);
+        osd_draw_overlay(slice);
 
         if (osd_dma_sync(g_dma_buf_fd, poff,
                          OSD_SLICE_SIZE) < 0)
@@ -310,6 +552,22 @@ int osd_init(void)
     } else {
         printf("[ak_osd] Initializing hardware OSD (dynamic timestamp)...\n");
     }
+    fflush(stdout);
+
+    /* Never change geometry while an earlier allocation may be referenced. */
+    if (g_ion_allocated || g_osd_hw_referenced || g_osd_hw_active) {
+        fprintf(stderr, "[ak_osd] Cannot reinitialize allocated OSD geometry\n");
+        return -1;
+    }
+
+    g_wifi_format = osd_wifi_format_from_env(getenv("AK_OSD_WIFI_FORMAT"));
+    g_osd_width = osd_width_from_env(getenv("AK_OSD_WIFI_LAYOUT"), g_wifi_format);
+    g_wifi_last_poll = -1;
+    g_wifi_quality = -1;
+    g_wifi_dbm = 0;
+
+    printf("[ak_osd] Geometry %dx%d pitch=%u slice=%u total=%u\n",
+           OSD_WIDTH, OSD_HEIGHT, OSD_LINE_PITCH, OSD_SLICE_SIZE, OSD_TOTAL_SIZE);
     fflush(stdout);
 
     /* Step 1: Open /dev/ion */
@@ -389,10 +647,12 @@ int osd_init(void)
            g_osd_vaddr, (unsigned)OSD_TOTAL_SIZE);
     fflush(stdout);
 
-    /* Step 5: Initialize all 3 slice buffers with the timestamp */
+    osd_wifi_refresh(ak_mono_ms());
+
+    /* Step 5: Initialize all 3 slice buffers with the overlay */
     for (int s = 0; s < 3; s++) {
         uint8_t *slice = (uint8_t *)g_osd_vaddr + s * OSD_SLICE_SIZE;
-        osd_draw_timestamp(slice);
+        osd_draw_overlay(slice);
     }
 
     /* Step 6: DMA-BUF cache sync before hardware activation */
@@ -452,10 +712,10 @@ int osd_init(void)
     ctrl_req.channel_id     = 0;                /* Main 1080p channel */
     ctrl_req.region_id      = 0;                /* Region 0 */
     ctrl_req.enable         = 1;                /* Enable display */
-    ctrl_req.total_buf_size = OSD_TOTAL_SIZE;   /* 15360 (kernel divides by 3) */
+    ctrl_req.total_buf_size = OSD_TOTAL_SIZE;   /* Kernel divides by 3 */
     ctrl_req.start_x        = OSD_POS_X;        /* 32 */
     ctrl_req.start_y        = OSD_POS_Y;        /* 32 */
-    ctrl_req.width          = OSD_WIDTH;        /* 320 */
+    ctrl_req.width          = OSD_WIDTH;        /* Selected before allocation */
     ctrl_req.height         = OSD_HEIGHT;       /* 32 */
     ctrl_req.alpha          = OSD_ALPHA_GLOBAL; /* Alpha 2 observed in stock firmware */
     ctrl_req.color_format   = OSD_BPP_MODE;     /* 2 = 4-bpp */
@@ -515,8 +775,8 @@ int osd_init(void)
     printf("[ak_osd] Dynamic timestamp enabled (1 Hz)\n");
     fflush(stdout);
 
-    printf("[ak_osd] OSD configuration submitted successfully (320x32 @ %d,%d, paddr=0x%08x)\n",
-           OSD_POS_X, OSD_POS_Y, g_osd_paddr);
+    printf("[ak_osd] OSD configuration submitted successfully (%dx%d @ %d,%d, paddr=0x%08x)\n",
+           OSD_WIDTH, OSD_HEIGHT, OSD_POS_X, OSD_POS_Y, g_osd_paddr);
     fflush(stdout);
     return 0;
 }

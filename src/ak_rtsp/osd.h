@@ -15,14 +15,18 @@ extern "C" {
  */
 
 /*
- * Initialize the hardware OSD subsystem (static test pattern).
+ * Initialize the hardware OSD subsystem (timestamp and optional Wi-Fi).
  *
  * Checks if experimental OSD is enabled (disabled by default, can be enabled
  * via environment variable AK_OSD_ENABLE=1 or calling osd_set_enabled(1)).
+ * AK_OSD_WIFI_FORMAT=off|bars|percent|dbm|all (default all) adds a Wi-Fi
+ * indicator sampled from /proc/net/wireless every five seconds.
+ * AK_OSD_WIFI_LAYOUT=compact|wide (default wide) selects a 320 or 512
+ * pixel width before DMA allocation. With Wi-Fi off, width is always 320.
  * If enabled:
  *   1. Opens /dev/ion and allocates contiguous DMA memory (triple-buffered).
  *   2. Maps DMA buffer to userspace via exported dma-buf fd.
- *   3. Fills the 3 buffers with a static 320x32 test rectangle.
+ *   3. Fills the 3 buffers with a 320x32 or 512x32 timestamp/Wi-Fi overlay.
  *   4. Performs DMA-BUF cache sync (aborts init if sync fails before hardware activation).
  *   5. Programs the 16-color AYUV palette to the ISP PP block.
  *   6. Sends ISP_SUB_CMD_OSD_CTRL (0x40045003) to configure and activate the region.
@@ -61,7 +65,7 @@ void osd_confirm_idle(void);
  * Only frees DMA buffers if the hardware PP block is confirmed NOT to reference them
  * (i.e. osd_disable succeeded and the video pipeline has stopped / drained).
  * If hardware may still reference the buffer, memory is purposefully retained
- * (leak of ~15 KB) to protect the kernel from bus errors and memory corruption.
+ * (leak of ~15-24 KiB) to protect the kernel from bus errors and memory corruption.
  */
 void osd_release(void);
 
