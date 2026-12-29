@@ -14,7 +14,7 @@ This repository is an independently maintained fork of [FluxAlchemist's original
 
 ![Camera front and PCB](images/1.jpg)
 
-**Latest release:** [v1.3.0 — Wi-Fi signal OSD](https://git.uzurka.fr/uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/tag/v1.3.0)
+**Latest release:** [v1.3.0 — Audio notifications](https://git.uzurka.fr/uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/tag/v1.3.0)
 
 ## Features
 
@@ -220,7 +220,7 @@ Use a restreamer such as go2rtc for multiple consumers instead of assuming that 
 
 The firmware wrapper enables the hardware OSD at boot. It draws the overlay directly through the Anyka ISP before hardware H.264 encoding, without software video transcoding.
 
-Since v1.3.0, the default layout displays the date and time, four Wi-Fi quality bars, a percentage and RSSI in dBm on one line. The timestamp is refreshed once per second; signal information is read from the `wlan0` entry in `/proc/net/wireless` at most once every five seconds. The percentage is the driver's link-quality value normalized from 0–70 to 0–100%, not the RSSI converted to a percentage or a measure of throughput. Unavailable readings are shown as placeholders (hollow bars, `--%` and `--dBm` in the combined mode).
+Since v1.2.0, the default layout displays the date and time, four Wi-Fi quality bars, a percentage and RSSI in dBm on one line. The timestamp is refreshed once per second; signal information is read from the `wlan0` entry in `/proc/net/wireless` at most once every five seconds. The percentage is the driver's link-quality value normalized from 0–70 to 0–100%, not the RSSI converted to a percentage or a measure of throughput. Unavailable readings are shown as placeholders (hollow bars, `--%` and `--dBm` in the combined mode).
 
 The optional persistent configuration files are:
 
@@ -262,6 +262,36 @@ Configuration is read at application startup: restart the camera after changing 
 See [OSD reverse engineering notes](docs/osd_reverse_engineering.md) for the hardware implementation and DMA safety considerations.
 
 The firmware also supports explicit root-account commissioning via a physical SD provisioning file, introduced in the previous release. An ordinary APP upgrade does not reset the root password. Do not leave a provisioning file containing credentials on the SD card after commissioning.
+
+
+## Audio notifications
+
+Since v1.3.0, the firmware supports boot and Wi-Fi connection sounds
+through the built-in speaker.
+
+- Boot and Wi-Fi connection notifications enabled by default.
+- Wi-Fi notification requires successful WPA authentication and an IPv4 address.
+- Each notification is played at most once per system boot.
+- Talkback takes priority over notification playback.
+- Custom audio files are converted to G.711 A-law at build time.
+
+Persistent configuration in `/etc/config/sound.conf`:
+
+```ini
+AK_SOUND_BOOT=1
+AK_SOUND_WIFI_CONNECTED=1
+AK_SOUND_BOOT_FILE=/usr/share/lsc-boot.alaw
+AK_SOUND_WIFI_FILE=/usr/share/lsc-wifi.alaw
+```
+
+To build a firmware image with your own sounds:
+
+```bash
+BOOT_MP3=/path/to/boot.mp3 WIFI_MP3=/path/to/wifi.mp3 bash build_firmware.sh
+```
+
+Audio notifications use 8 kHz mono G.711 A-law and are limited to
+2.048 seconds per sound.
 
 ## Live tuning and night vision
 

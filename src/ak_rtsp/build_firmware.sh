@@ -62,6 +62,59 @@ install -m 0755 "$TEMPLATES/lsc_root_provision.sh" \
 echo "Copying freshly built ak_rtsp binary into app_patched/bin/..."
 cp "$BINARY" "$PATCHED/bin/ak_rtsp"
 
+# Convert the user's own stock prompt at build time (not redistributed in
+# source control). Keep the firmware free of MP3 decoder dependencies.
+BOOT_MP3="${BOOT_MP3:-$APP_EXTRACTED/share/hutong_sound1.mp3}"
+BOOT_ALAW="$PATCHED/share/lsc-boot.alaw"
+if [ -s "$BOOT_MP3" ]; then
+    echo "Converting stock boot sound (G.711 A-law, 8 kHz mono)..."
+    command -v ffmpeg >/dev/null || {
+        echo "FATAL: ffmpeg is required to convert the boot sound" >&2
+        exit 1
+    }
+    mkdir -p "$PATCHED/share"
+    ffmpeg -nostdin -hide_banner -loglevel error -y \
+        -i "$BOOT_MP3" -ar 8000 -ac 1 -c:a pcm_alaw \
+        -f alaw "$BOOT_ALAW"
+    BOOT_SIZE=$(wc -c < "$BOOT_ALAW")
+    if [ "$BOOT_SIZE" -lt 480 ] || [ "$BOOT_SIZE" -gt 16384 ]; then
+        echo "FATAL: unexpected boot sound size: $BOOT_SIZE bytes" >&2
+        exit 1
+    fi
+    chmod 644 "$BOOT_ALAW"
+else
+    echo "WARNING: stock boot sound missing; firmware will start silently."
+    rm -f "$BOOT_ALAW"
+fi
+
+# Optional, user-supplied Wi-Fi prompt. Do not bundle third-party audio
+# in source control. The caller chooses WIFI_MP3 when building an image.
+WIFI_MP3="${WIFI_MP3:-}"
+WIFI_ALAW="$PATCHED/share/lsc-wifi.alaw"
+if [ -n "$WIFI_MP3" ]; then
+    if [ ! -s "$WIFI_MP3" ]; then
+        echo "FATAL: Wi-Fi sound not found: $WIFI_MP3" >&2
+        exit 1
+    fi
+    echo "Converting Wi-Fi sound (G.711 A-law, 8 kHz mono)..."
+    command -v ffmpeg >/dev/null || {
+        echo "FATAL: ffmpeg is required to convert the Wi-Fi sound" >&2
+        exit 1
+    }
+    mkdir -p "$PATCHED/share"
+    ffmpeg -nostdin -hide_banner -loglevel error -y \
+        -i "$WIFI_MP3" -ar 8000 -ac 1 -c:a pcm_alaw \
+        -f alaw "$WIFI_ALAW"
+    WIFI_SIZE=$(wc -c < "$WIFI_ALAW")
+    if [ "$WIFI_SIZE" -lt 480 ] || [ "$WIFI_SIZE" -gt 16384 ]; then
+        echo "FATAL: unexpected Wi-Fi sound size: $WIFI_SIZE bytes" >&2
+        exit 1
+    fi
+    chmod 644 "$WIFI_ALAW"
+else
+    rm -f "$WIFI_ALAW"
+fi
+
 cd "$FW_DIR"
 rm -f new_app_gzip.squashfs
 mksquashfs app_patched new_app_gzip.squashfs -comp gzip -b 131072 -all-root -noappend

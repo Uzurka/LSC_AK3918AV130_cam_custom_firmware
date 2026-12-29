@@ -65,6 +65,57 @@ if [ -x /usr/sbin/lsc_root_provision.sh ]; then
     /usr/sbin/lsc_root_provision.sh || echo "ak_rtsp_wrapper: root provisioning failed; continuing"
 fi
 
+# --- Boot and Wi-Fi sounds ---
+AK_SOUND_BOOT=1
+AK_SOUND_BOOT_FILE=/usr/share/lsc-boot.alaw
+AK_SOUND_WIFI_CONNECTED=1
+AK_SOUND_WIFI_FILE=/usr/share/lsc-wifi.alaw
+
+if [ -f /etc/config/sound.conf ]; then
+    . /etc/config/sound.conf
+fi
+
+export AK_SOUND_BOOT AK_SOUND_BOOT_FILE
+export AK_SOUND_WIFI_CONNECTED AK_SOUND_WIFI_FILE
+
+# Watch for the first successful WPA association with an IPv4 address.
+# Keep the marker across watchdog respawns, but never across a reboot.
+# This runs separately from ak_rtsp: no command or network polling on the
+# camera's audio/RTSP threads.
+WIFI_SOUND_READY=/tmp/.lsc_wifi_ready
+WIFI_SOUND_PLAYED=/tmp/.lsc_wifi_sound_played
+wifi_sound_wait()
+{
+    while kill -0 "$1" 2>/dev/null; do
+        [ -f "$WIFI_SOUND_READY" ] && return
+        wifi_status=$(wpa_cli -i wlan0 status 2>/dev/null) || wifi_status=
+        if printf '%s\n' "$wifi_status" | awk -F= '
+            $1 == "wpa_state" && $2 == "COMPLETED" { ready=1 }
+            $1 == "ip_address" && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ &&
+                $2 != "0.0.0.0" { addr=1 }
+            END { exit !(ready && addr) }
+        '; then
+            (umask 077; : > "$WIFI_SOUND_READY")
+            return
+        fi
+        sleep 1
+    done
+}
+
+WIFI_SOUND_PID=
+if [ "$AK_SOUND_WIFI_CONNECTED" = "1" ] &&
+   [ -r "$AK_SOUND_WIFI_FILE" ] &&
+   [ ! -f "$WIFI_SOUND_READY" ] &&
+   [ ! -f "$WIFI_SOUND_PLAYED" ] &&
+   command -v wpa_cli >/dev/null 2>&1; then
+    wifi_sound_wait "$$" &
+    WIFI_SOUND_PID=$!
+fi
+
 /usr/bin/ak_rtsp
 RET=$?
+if [ -n "$WIFI_SOUND_PID" ]; then
+    kill "$WIFI_SOUND_PID" 2>/dev/null || :
+    wait "$WIFI_SOUND_PID" 2>/dev/null || :
+fi
 exit $RET

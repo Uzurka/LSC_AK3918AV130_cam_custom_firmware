@@ -11,6 +11,7 @@
 #include "ak_rtsp.h"
 #include "ak_ioctls.h"
 #include "audio.h"
+#include <stdlib.h>
 #include "ak_time.h"
 
 static int g_audio_fd = -1;
@@ -153,6 +154,15 @@ struct talk_pars {
 static pthread_mutex_t g_talk_lock = PTHREAD_MUTEX_INITIALIZER;
 static int16_t  g_talk_ring[TALK_RING];
 static uint32_t g_talk_head, g_talk_tail;           /* head = write, tail = read */
+
+/* Notifications are staged as G.711 A-law (8 kHz mono). The playback
+ * owner moves one at a time into the existing PCM ring. All accesses
+ * after audio_start() creates the workers use g_talk_lock. */
+static uint8_t g_boot_sound[TALK_RING], g_wifi_sound[TALK_RING];
+static size_t g_boot_sound_len, g_wifi_sound_len;
+static int g_notification_in_ring;
+#define WIFI_READY_FLAG "/tmp/.lsc_wifi_ready"
+#define WIFI_PLAYED_FLAG "/tmp/.lsc_wifi_sound_played"
 /* src: ak_pcm.h MIXER_OUT_SEL bits — 4 = DAC, 2 = LINEIN, 1 = MIC. aoplay's
  * 6 (DAC+LINEIN) also routes the analog input straight to the speaker
  * (feedback/larsen), so DAC only is the default. */
@@ -205,6 +215,104 @@ static int16_t ulaw2lin(uint8_t u)
     return (int16_t)((u & 0x80) ? (0x84 - t) : (t - 0x84));
 }
 
+/* One attempt per kernel boot; /tmp survives watchdog process restarts
+ * but is cleared at reboot. Missing or invalid audio files are nonfatal. */
+static size_t notification_load(const char *enabled_env, const char *file_env,
+                                const char *default_path, const char *marker,
+                                uint8_t *dst, const char *name)
+{
+    const char *enabled = getenv(enabled_env);
+    const char *path = getenv(file_env);
+    if (!enabled || strcmp(enabled, "1") != 0 ||
+        g_audio_playback_fd < 0 || access(marker, F_OK) == 0)
+        return 0;
+    if (!path || !*path) path = default_path;
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        printf("[%s-sound] cannot open %s: %s\n", name, path, strerror(errno));
+        return 0;
+    }
+    size_t n = fread(dst, 1, TALK_RING, f);
+    int extra = fgetc(f);
+    int failed = ferror(f);
+    fclose(f);
+    if (failed || extra != EOF || n < TALK_PREFILL) {
+        printf("[%s-sound] invalid A-law file (expected %d..%d bytes)\n",
+               name, TALK_PREFILL, TALK_RING);
+        return 0;
+    }
+    printf("[%s-sound] loaded %zu bytes (%s)\n", name, n, path);
+    return n;
+}
+
+/* Reserve the attempt before exposing it to the speaker. Do not repeat
+ * after a watchdog restart, even if an interphone interrupts playback. */
+static int notification_reserve(const char *marker)
+{
+    int fd = open(marker, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) {
+        if (errno != EEXIST) perror("[notification] create marker");
+        return 0;
+    }
+    close(fd);
+    return 1;
+}
+
+static void notification_load_all(void)
+{
+    const char *boot_marker = "/tmp/.lsc_boot_sound_played";
+    g_notification_in_ring = 0;
+    g_boot_sound_len = notification_load("AK_SOUND_BOOT",
+        "AK_SOUND_BOOT_FILE", "/usr/share/lsc-boot.alaw",
+        boot_marker, g_boot_sound, "boot");
+    if (g_boot_sound_len && !notification_reserve(boot_marker))
+        g_boot_sound_len = 0;
+    g_wifi_sound_len = notification_load("AK_SOUND_WIFI_CONNECTED",
+        "AK_SOUND_WIFI_FILE", "/usr/share/lsc-wifi.alaw",
+        WIFI_PLAYED_FLAG, g_wifi_sound, "wifi");
+}
+
+/* Caller holds g_talk_lock and has verified that the ring is empty. */
+static void notification_queue(const uint8_t *data, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        g_talk_ring[g_talk_head % TALK_RING] = alaw2lin(data[i]);
+        g_talk_head++;
+    }
+    g_notification_in_ring = 1;
+}
+
+/* Only called by the playback owner. Waiting for speaker OFF and an empty
+ * ring avoids playing on top of a boot sound or a live interphone session.
+ * The wrapper creates WIFI_READY_FLAG after WPA completion and IPv4.
+ * No external processes or network waits run in the audio threads. */
+static void notification_try_enqueue(void)
+{
+    size_t queued = 0;
+    const char *name = NULL;
+    pthread_mutex_lock(&g_talk_lock);
+    if (g_talk_head == g_talk_tail && !g_talk_active) {
+        if (g_boot_sound_len) {
+            queued = g_boot_sound_len;
+            name = "boot";
+            notification_queue(g_boot_sound, queued);
+            g_boot_sound_len = 0;
+        } else if (g_wifi_sound_len && access(WIFI_READY_FLAG, F_OK) == 0) {
+            if (notification_reserve(WIFI_PLAYED_FLAG)) {
+                queued = g_wifi_sound_len;
+                name = "wifi";
+                notification_queue(g_wifi_sound, queued);
+            }
+            g_wifi_sound_len = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_talk_lock);
+    if (queued) {
+        printf("[%s-sound] queued %zu samples\n", name, queued);
+        fflush(stdout);
+    }
+}
+
 void audio_talk_push_g711(const uint8_t *data, size_t len, int pt)
 {
     static int warned_pt = -1, warned_full = 0;
@@ -216,6 +324,15 @@ void audio_talk_push_g711(const uint8_t *data, size_t len, int pt)
         return;
     }
     pthread_mutex_lock(&g_talk_lock);
+    /* Incoming interphone audio always wins. Drop an interrupted
+     * notification, but allow a not-yet-played Wi-Fi prompt after talk ends. */
+    if (len) {
+        g_boot_sound_len = 0;
+        if (g_notification_in_ring) {
+            g_talk_tail = g_talk_head;
+            g_notification_in_ring = 0;
+        }
+    }
     for (size_t i = 0; i < len; i++) {
         if (g_talk_head - g_talk_tail >= TALK_RING) {
             if (!warned_full) { printf("[talk] queue full, dropping audio\n"); warned_full = 1; }
@@ -244,6 +361,8 @@ static size_t talk_pop(int16_t *dst, size_t n)
     for (size_t i = 0; i < got; i++)
         dst[i] = g_talk_ring[(g_talk_tail + i) % TALK_RING];
     g_talk_tail += got;
+    if (g_talk_tail == g_talk_head)
+        g_notification_in_ring = 0;
     pthread_mutex_unlock(&g_talk_lock);
     for (size_t i = got; i < n; i++) dst[i] = 0;
     return got;
@@ -532,6 +651,7 @@ static void *talk_direct_loop(void *arg)
             continue;
         }
 
+        notification_try_enqueue();
         size_t avail = talk_avail();
         if (!g_talk_active) {
             if (avail < TALK_PREFILL) { usleep(20000); continue; }
@@ -627,6 +747,8 @@ static void *audio_playback_loop(void *arg)
             continue;
         }
         consecutive_fails = 0;
+        if (n == (ssize_t)len)
+            notification_try_enqueue();
     }
     if (g_talk_active) talk_set_state(0);
     return NULL;
@@ -847,6 +969,7 @@ int audio_start(void)
      * while capture is already mid-read, not merely after capture's config
      * ioctls returned success. */
     audio_init_playback();
+    notification_load_all();
 
     if (g_audio_playback_fd >= 0) {
         g_playback_running = 1;
