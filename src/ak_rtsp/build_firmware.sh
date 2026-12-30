@@ -61,6 +61,7 @@ install -m 0755 "$TEMPLATES/lsc_root_provision.sh" \
 
 echo "Copying freshly built ak_rtsp binary into app_patched/bin/..."
 cp "$BINARY" "$PATCHED/bin/ak_rtsp"
+install -m 755 "$SCRIPT_DIR/ota_worker" "$PATCHED/sbin/ota_worker"
 
 # Convert the user's own stock prompt at build time (not redistributed in
 # source control). Keep the firmware free of MP3 decoder dependencies.
@@ -117,7 +118,7 @@ fi
 
 cd "$FW_DIR"
 rm -f new_app_gzip.squashfs
-mksquashfs app_patched new_app_gzip.squashfs -comp gzip -b 131072 -all-root -noappend
+mksquashfs app_patched new_app_gzip.squashfs -comp gzip -b 131072 -all-root -noappend -p "bin/ak_rtsp m 0755 0 0" -p "sbin/ota_worker m 0755 0 0"
 
 echo "Round-trip verifying..."
 rm -rf /tmp/rt_check

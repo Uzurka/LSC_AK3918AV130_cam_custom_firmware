@@ -1,0 +1,3 @@
+[submodule "src/ak_rtsp/vendor/monocypher"]
+	path = src/ak_rtsp/vendor/monocypher
+	url = https://github.com/LoupVaillant/Monocypher.git

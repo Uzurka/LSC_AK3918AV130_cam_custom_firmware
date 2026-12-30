@@ -9,15 +9,22 @@
 #include <pthread.h>
 #include <poll.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/random.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <linux/watchdog.h>
+#include "ota_install.h"
 #include <netinet/in.h>
 
 #include "http.h"
 #include "night.h"
 #include "ae.h"
 #include "ak_time.h"
+#include "ota_verify.h"
+#include "release_version.h"
 
 /* One bounded request per connection. No generic command execution, static
  * files, CORS, chunked bodies, or persistent HTTP sessions. Plain HTTP is
@@ -38,6 +45,20 @@
 #define REQUEST_MS 3000
 #define WRITE_MS 1000
 
+/* OTA phase 1: receive only. No flash device access, reboot or installer.
+ * The APP image is exactly 5 MiB including padding. Keep staging on RAM,
+ * never CONFIG. A later installer must verify a signed manifest and image. */
+#ifndef OTA_DIR
+#define OTA_DIR "/tmp/lsc-ota"
+#endif
+#define OTA_IMAGE "firmware.squashfs"
+#define OTA_PART "firmware.part"
+#define OTA_MANIFEST "manifest.signed"
+#define OTA_SIZE (5u * 1024u * 1024u)
+#define OTA_RESERVE (4u * 1024u * 1024u)
+#define OTA_TOTAL_MS 120000
+#define OTA_IDLE_MS 5000
+
 static char g_token[TOKEN_LEN + 1];
 static pthread_mutex_t g_http_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t g_http_tid;
@@ -45,6 +66,13 @@ static int g_http_running;
 static int g_http_started;
 static int g_listener = -1;
 static unsigned int g_port = HTTP_PORT;
+static int g_ota_staging;
+static int g_ota_install;
+static pid_t g_ota_child = -1;
+/* Accessed only by the single HTTP worker. Reset on daemon restart.
+ * A future installer must reverify the exact image independently. */
+static char g_ota_version[OTA_VERSION_MAX];
+static struct stat g_ota_verified_file;
 
 static char *trim_config(char *s)
 {
@@ -62,6 +90,9 @@ static int load_config(int *enabled)
 {
     *enabled = 0;
     g_port = HTTP_PORT;
+    g_ota_staging = 0;
+    g_ota_install = 0;
+    g_ota_version[0] = '\0';
     FILE *f = fopen(HTTP_CONFIG_PATH, "r");
     if (!f) {
         if (errno == ENOENT) return 0;
@@ -69,7 +100,7 @@ static int load_config(int *enabled)
         return -1;
     }
     char line[128];
-    int have_enabled = 0, have_port = 0;
+    int have_enabled = 0, have_port = 0, have_ota = 0, have_install = 0;
     int valid = 1;
     while (fgets(line, sizeof(line), f)) {
         if (!strchr(line, '\n') && !feof(f)) { valid = 0; break; }
@@ -97,6 +128,14 @@ static int load_config(int *enabled)
             }
             g_port = (unsigned int)v;
             have_port = 1;
+        } else if (!strcmp(key, "ota_staging") && !have_ota &&
+                   (!strcmp(value, "0") || !strcmp(value, "1"))) {
+            g_ota_staging = value[0] == '1';
+            have_ota = 1;
+        } else if (!strcmp(key, "ota_install") && !have_install &&
+                   (!strcmp(value, "0") || !strcmp(value, "1"))) {
+            g_ota_install = value[0] == '1';
+            have_install = 1;
         } else {
             valid = 0;
             break;
@@ -104,7 +143,7 @@ static int load_config(int *enabled)
     }
     if (ferror(f)) valid = 0;
     fclose(f);
-    if (!valid || !have_enabled) {
+    if (!valid || !have_enabled || (g_ota_install && !g_ota_staging)) {
         fprintf(stderr, "[http] invalid config, API disabled\n");
         return -1;
     }
@@ -232,7 +271,7 @@ static int recv_more(int fd, char *buf, size_t *used, size_t cap, long long dead
         ssize_t n = recv(fd, buf + *used, cap - *used, 0);
         if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
             continue;
-        if (n <= 0 || memchr(buf + *used, '\0', (size_t)n)) return -1;
+        if (n <= 0) return -1;
         *used += (size_t)n;
         buf[*used] = '\0'; /* caller reserves a byte */
         return 0;
@@ -249,14 +288,15 @@ static char *trim_header(char *s)
     return s;
 }
 
-static int parse_length(const char *s, size_t *value)
+static int parse_length(const char *s, size_t *value, size_t max)
 {
     if (s[0] < '0' || s[0] > '9') return -1;
     size_t v = 0;
     for (; *s; ++s) {
         if (*s < '0' || *s > '9') return -1;
-        v = 10 * v + (size_t)(*s - '0'); /* v <= BODY_MAX before each iteration */
-        if (v > BODY_MAX) return 1;
+        size_t digit = (size_t)(*s - '0');
+        if (digit > max || v > (max - digit) / 10) return 1;
+        v = 10 * v + digit;
     }
     *value = v;
     return 0;
@@ -326,15 +366,424 @@ static void night_response(int fd, int accepted)
     respond(fd, accepted ? 202 : 200, accepted ? "Accepted" : "OK", NULL, body);
 }
 
+static char *find_header_boundary(char *buf, size_t used)
+{
+    /* A binary image can arrive alongside the final header bytes. Never
+     * use strlen/strstr to search a buffer that may already contain NULs. */
+    for (size_t i = 0; i + 4 <= used; ++i)
+        if (!memcmp(buf + i, "\r\n\r\n", 4)) return buf + i;
+    return NULL;
+}
+
+static int running(void);
+
+static void ota_error(int fd)
+{
+    respond(fd, 500, "Internal Server Error", NULL,
+            "{\"error\":\"staging_io_error\"}\n");
+}
+
+static int ota_open_dir(int create)
+{
+    if (create && mkdir(OTA_DIR, 0700) != 0 && errno != EEXIST) return -1;
+    int dir = open(OTA_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0) return -1;
+    struct stat st;
+    if (fstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) ||
+        st.st_uid != geteuid() || (st.st_mode & 0777) != 0700) {
+        close(dir);
+        errno = EACCES;
+        return -1;
+    }
+    return dir;
+}
+
+/* Return 1 for an existing private regular file, 0 for absent, -1 otherwise. */
+static int ota_file_state(int dir, const char *name, struct stat *st)
+{
+    if (fstatat(dir, name, st, AT_SYMLINK_NOFOLLOW) != 0)
+        return errno == ENOENT ? 0 : -1;
+    if (!S_ISREG(st->st_mode) || st->st_uid != geteuid() ||
+        st->st_nlink != 1 || (st->st_mode & 0777) != 0600)
+        return -1;
+    return 1;
+}
+
+static void ota_status(int fd, int code, const char *state, size_t bytes)
+{
+    char body[512];
+    int verified = !strcmp(state, "staged_verified");
+    char version[OTA_VERSION_MAX + 3] = "null";
+    if (verified) snprintf(version, sizeof(version), "\"%s\"", g_ota_version);
+    snprintf(body, sizeof(body),
+             "{\"enabled\":%s,\"state\":\"%s\",\"bytes\":%zu,"
+             "\"expected_bytes\":%u,\"signature_verified\":%s,"
+             "\"version\":%s,\"install_supported\":%s}\n",
+             g_ota_staging ? "true" : "false", state, bytes, OTA_SIZE,
+             verified ? "true" : "false", version,
+             g_ota_install ? "true" : "false");
+    respond(fd, code, code == 201 ? "Created" : "OK", NULL, body);
+}
+
+static void ota_get_status(int fd)
+{
+    if (!g_ota_staging) { ota_status(fd, 200, "disabled", 0); return; }
+    int dir = ota_open_dir(0);
+    if (dir < 0) {
+        if (errno == ENOENT) ota_status(fd, 200, "idle", 0);
+        else ota_error(fd);
+        return;
+    }
+    struct stat image, part, lock;
+    if (fstatat(dir, OTA_INSTALL_LOCK, &lock, AT_SYMLINK_NOFOLLOW) == 0) {
+        close(dir);
+        ota_status(fd, 200, "installer_reserved", OTA_SIZE);
+        return;
+    }
+    int a = ota_file_state(dir, OTA_IMAGE, &image);
+    int b = ota_file_state(dir, OTA_PART, &part);
+    close(dir);
+    if (a < 0 || b < 0 || (a && b) ||
+        (a && image.st_size != OTA_SIZE) ||
+        (b && (part.st_size < 0 || part.st_size > OTA_SIZE))) {
+        ota_error(fd);
+        return;
+    }
+    if (!a || !ota_same_file(&image, &g_ota_verified_file))
+        g_ota_version[0] = '\0';
+    if (a) ota_status(fd, 200, g_ota_version[0] ? "staged_verified" :
+                      "staged_unverified", (size_t)image.st_size);
+    else if (b) ota_status(fd, 200, "incomplete", (size_t)part.st_size);
+    else ota_status(fd, 200, "idle", 0);
+}
+
+static void ota_delete(int fd)
+{
+    g_ota_version[0] = '\0';
+    int dir = ota_open_dir(0);
+    if (dir < 0) {
+        if (errno == ENOENT) ota_status(fd, 200, "idle", 0);
+        else ota_error(fd);
+        return;
+    }
+    int ok = 1;
+    /* Fixed names in the private directory; unlink never follows symlinks. */
+    if (unlinkat(dir, OTA_PART, 0) != 0 && errno != ENOENT) ok = 0;
+    if (unlinkat(dir, OTA_IMAGE, 0) != 0 && errno != ENOENT) ok = 0;
+    if (unlinkat(dir, OTA_MANIFEST, 0) != 0 && errno != ENOENT) ok = 0;
+    close(dir);
+    if (ok) ota_status(fd, 200, "idle", 0);
+    else ota_error(fd);
+}
+
+static int ota_write_all(int fd, const char *data, size_t len)
+{
+    while (len) {
+        ssize_t n = write(fd, data, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        data += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static void ota_upload(int fd, const char *initial, size_t received)
+{
+    int dir = ota_open_dir(1);
+    if (dir < 0) { ota_error(fd); return; }
+    struct stat st;
+    int a = ota_file_state(dir, OTA_IMAGE, &st);
+    int b = ota_file_state(dir, OTA_PART, &st);
+    if (a < 0 || b < 0) {
+        close(dir);
+        ota_error(fd);
+        return;
+    }
+    if (a || b) {
+        close(dir);
+        respond(fd, 409, "Conflict", NULL,
+                "{\"error\":\"stage_exists_delete_first\"}\n");
+        return;
+    }
+    struct statvfs space;
+    if (fstatvfs(dir, &space) != 0) {
+        close(dir);
+        ota_error(fd);
+        return;
+    }
+    if ((uint64_t)space.f_bavail * space.f_frsize < OTA_SIZE + OTA_RESERVE) {
+        close(dir);
+        respond(fd, 507, "Insufficient Storage", NULL,
+                "{\"error\":\"insufficient_tmp_space\"}\n");
+        return;
+    }
+    g_ota_version[0] = '\0';
+    if (unlinkat(dir, OTA_MANIFEST, 0) != 0 && errno != ENOENT) {
+        close(dir); ota_error(fd); return;
+    }
+    int out = openat(dir, OTA_PART, O_RDWR | O_CREAT | O_EXCL |
+                     O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (out < 0) { close(dir); ota_error(fd); return; }
+    int code = 500;
+    if (fchmod(out, 0600) != 0 || ota_write_all(out, initial, received) != 0)
+        goto done;
+    char chunk[8192];
+    long long total_end = ak_mono_ms() + OTA_TOTAL_MS;
+    long long idle_end = ak_mono_ms() + OTA_IDLE_MS;
+    while (received < OTA_SIZE) {
+        if (!running()) goto done;
+        long long end = total_end < idle_end ? total_end : idle_end;
+        /* Short polling slices allow http_stop() to cancel a slow upload. */
+        long long slice = ak_mono_ms() + 200;
+        if (slice > end) slice = end;
+        int ready = wait_fd(fd, POLLIN, slice);
+        if (ready == 0) {
+            if (ak_mono_ms() >= end) { code = 408; goto done; }
+            continue;
+        }
+        if (ready < 0) goto done;
+        size_t remain = OTA_SIZE - received;
+        ssize_t n = recv(fd, chunk, remain < sizeof(chunk) ? remain : sizeof(chunk), 0);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+            continue;
+        if (n <= 0) { code = 400; goto done; }
+        if (ota_write_all(out, chunk, (size_t)n) != 0) goto done;
+        received += (size_t)n;
+        idle_end = ak_mono_ms() + OTA_IDLE_MS;
+    }
+    /* Only format plausibility, NOT a signature or full SquashFS validation. */
+    char magic[4];
+    if (pread(out, magic, sizeof(magic), 0) != sizeof(magic) ||
+        memcmp(magic, "hsqs", sizeof(magic))) {
+        code = 422;
+        goto done;
+    }
+    if (fsync(out) != 0) goto done;
+    if (close(out) != 0) { out = -1; goto done; }
+    out = -1;
+    if (renameat(dir, OTA_PART, dir, OTA_IMAGE) != 0) goto done;
+    close(dir);
+    printf("[http] OTA image staged (unverified, %u bytes); no installation\n", OTA_SIZE);
+    ota_status(fd, 201, "staged_unverified", OTA_SIZE);
+    return;
+
+done:
+    if (out >= 0) close(out);
+    if (unlinkat(dir, OTA_PART, 0) != 0 && errno != ENOENT) code = 500;
+    close(dir);
+    if (code == 408)
+        respond(fd, 408, "Request Timeout", NULL, "{\"error\":\"upload_timeout\"}\n");
+    else if (code == 400)
+        respond(fd, 400, "Bad Request", NULL, "{\"error\":\"incomplete_upload\"}\n");
+    else if (code == 422)
+        respond(fd, 422, "Unprocessable Content", NULL, "{\"error\":\"invalid_squashfs_magic\"}\n");
+    else ota_error(fd);
+}
+
+static void ota_verify_stage(int fd, const uint8_t *body, size_t length)
+{
+    g_ota_version[0] = '\0';
+    int dir = ota_open_dir(0);
+    if (dir < 0) {
+        if (errno == ENOENT)
+            respond(fd, 409, "Conflict", NULL, "{\"error\":\"no_staged_image\"}\n");
+        else ota_error(fd);
+        return;
+    }
+    /* Discard any older manifest before attempting another verification. */
+    if (unlinkat(dir, OTA_MANIFEST, 0) != 0 && errno != ENOENT) {
+        close(dir); ota_error(fd); return;
+    }
+    int image = openat(dir, OTA_IMAGE, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    int err = errno;
+    if (image < 0) {
+        close(dir);
+        if (err == ENOENT)
+            respond(fd, 409, "Conflict", NULL, "{\"error\":\"no_staged_image\"}\n");
+        else ota_error(fd);
+        return;
+    }
+    char version[OTA_VERSION_MAX];
+    int rc = ota_verify_fd(image, body, length, version, &g_ota_verified_file);
+    close(image);
+    if (rc < 0) { close(dir); ota_error(fd); return; }
+    if (rc > 0) {
+        close(dir);
+        respond(fd, 422, "Unprocessable Content", NULL,
+                "{\"error\":\"invalid_signature_manifest_or_digest\"}\n");
+        return;
+    }
+    /* Store only a successfully verified signed manifest in the private
+     * staging directory. A detached worker must verify it again, from disk. */
+    int manifest = openat(dir, OTA_MANIFEST, O_WRONLY | O_CREAT | O_EXCL |
+                          O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (manifest < 0) { close(dir); ota_error(fd); return; }
+    int ok = fchmod(manifest, 0600) == 0 &&
+             ota_write_all(manifest, (const char *)body, length) == 0 &&
+             fsync(manifest) == 0;
+    if (close(manifest) != 0) ok = 0;
+    if (!ok) {
+        unlinkat(dir, OTA_MANIFEST, 0);
+        close(dir); ota_error(fd); return;
+    }
+    close(dir);
+    strcpy(g_ota_version, version);
+    printf("[http] OTA signed image verified (version %s); no installation\n", version);
+    ota_get_status(fd);
+}
+
+/* Same single HTTP worker serializes all mutations. An exclusive reservation
+ * survives daemon restarts. A stale reservation requires local inspection. */
+static int ota_busy(void)
+{
+    int dir = ota_open_dir(0);
+    if (dir < 0) return errno != ENOENT;
+    struct stat st;
+    int busy = fstatat(dir, OTA_INSTALL_LOCK, &st, AT_SYMLINK_NOFOLLOW) == 0 ||
+               errno != ENOENT;
+    close(dir);
+    return busy;
+}
+
+static int ota_copy_worker(int dir, int dry)
+{
+    int in = open(OTA_WORKER_SOURCE, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    /* Dev-only path: lets the owner validate the non-installing launcher
+     * via a manually provisioned root-owned binary before the first APP
+     * build. Never used for an actual installation. */
+    if (in < 0 && errno == ENOENT && dry)
+        in = open("/tmp/ota_worker", O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (in < 0) return -1;
+    struct stat st;
+    struct statvfs space;
+    if (fstat(in, &st) || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
+        (st.st_mode & 022) || st.st_size <= 0 || st.st_size > 4*1024*1024 ||
+        fstatvfs(dir, &space) ||
+        (uint64_t)space.f_bavail * space.f_frsize < (uint64_t)st.st_size + OTA_RESERVE) {
+        close(in);
+        return -1;
+    }
+    /* Always replace the executable with a fresh copy from trusted APP. */
+    if (unlinkat(dir, OTA_WORKER_NAME, 0) && errno != ENOENT) {
+        close(in); return -1;
+    }
+    int out = openat(dir, OTA_WORKER_NAME, O_WRONLY | O_CREAT | O_EXCL |
+                     O_NOFOLLOW | O_CLOEXEC, 0700);
+    if (out < 0) { close(in); return -1; }
+    char buf[8192];
+    off_t total = 0;
+    int ok = 1;
+    for (;;) {
+        ssize_t n = read(in, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { ok = 0; break; }
+        if (!n) break;
+        total += n;
+        if (total > st.st_size || ota_write_all(out, buf, (size_t)n)) { ok = 0; break; }
+    }
+    if (total != st.st_size || fchmod(out, 0700) || fsync(out)) ok = 0;
+    if (close(out)) ok = 0;
+    close(in);
+    if (!ok) unlinkat(dir, OTA_WORKER_NAME, 0);
+    return ok ? 0 : -1;
+}
+
+static void ota_launch(int fd, int dry)
+{
+    if (!g_ota_staging || (!dry && !g_ota_install)) {
+        respond(fd, 403, "Forbidden", NULL, "{\"error\":\"ota_install_disabled\"}\n");
+        return;
+    }
+    if (ota_busy()) {
+        respond(fd, 409, "Conflict", NULL, "{\"error\":\"installer_busy\"}\n");
+        return;
+    }
+    int dir = ota_open_dir(0);
+    if (dir < 0) {
+        respond(fd, 409, "Conflict", NULL, "{\"error\":\"no_verified_image\"}\n");
+        return;
+    }
+    struct stat image, manifest;
+    if (!g_ota_version[0] || ota_file_state(dir, OTA_IMAGE, &image) != 1 ||
+        !ota_same_file(&image, &g_ota_verified_file) ||
+        ota_file_state(dir, OTA_MANIFEST, &manifest) != 1) {
+        close(dir);
+        respond(fd, 409, "Conflict", NULL, "{\"error\":\"no_verified_image\"}\n");
+        return;
+    }
+    /* FD 4 is known on the tested board; fail closed if absent. */
+    if (!ota_watchdog_fd_ok(OTA_WATCHDOG_FD)) {
+        close(dir);
+        respond(fd, 503, "Service Unavailable", NULL, "{\"error\":\"no_inherited_watchdog\"}\n");
+        return;
+    }
+    int lock = openat(dir, OTA_INSTALL_LOCK, O_WRONLY | O_CREAT | O_EXCL |
+                      O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (lock < 0) { close(dir); ota_error(fd); return; }
+    close(lock);
+    int logfd = -1, nullfd = -1, wd = -1;
+    struct rlimit lim;
+    int gate[2] = {-1,-1};
+    if (ota_copy_worker(dir, dry) != 0 || getrlimit(RLIMIT_NOFILE, &lim) ||
+        lim.rlim_cur > 65536) goto failed;
+    wd = fcntl(OTA_WATCHDOG_FD, F_DUPFD_CLOEXEC, 10);
+    if (wd < 0) goto failed;
+    logfd = openat(dir, OTA_INSTALL_LOG, O_WRONLY | O_CREAT | O_TRUNC |
+                   O_NOFOLLOW | O_CLOEXEC, 0600);
+    nullfd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (logfd < 0 || nullfd < 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, gate) != 0) goto failed;
+    char parent[24];
+    snprintf(parent, sizeof(parent), "%ld", (long)getpid());
+    char *args[] = { OTA_DIR "/" OTA_WORKER_NAME,
+                     dry ? "--dry-run" : "--install", parent, NULL };
+    char *env[] = { "PATH=/bin:/sbin", NULL };
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(gate[1]);
+        char go;
+        /* Until parent closes the gate, no destructive action is possible. */
+        if (read(gate[0], &go, 1) != 1 || go != '1') _exit(1);
+        close(gate[0]);
+        if (setsid() < 0 || dup2(nullfd, 0) < 0 ||
+            dup2(logfd, 1) < 0 || dup2(logfd, 2) < 0 ||
+            dup2(wd, OTA_WATCHDOG_FD) < 0) _exit(1);
+        for (int i = 3; i < (int)lim.rlim_cur; ++i)
+            if (i != OTA_WATCHDOG_FD) close(i);
+        execve(args[0], args, env);
+        _exit(127);
+    }
+    if (pid < 0) goto failed;
+    g_ota_child = pid;
+    close(gate[0]);
+    close(logfd); close(nullfd); close(wd); close(dir);
+    respond(fd, 202, "Accepted", NULL, dry ?
+            "{\"state\":\"dry_run_accepted\"}\n" :
+            "{\"state\":\"install_accepted\"}\n");
+    /* send() uses MSG_NOSIGNAL elsewhere; ignore broken gate if child failed. */
+    (void)send(gate[1], "1", 1, MSG_NOSIGNAL);
+    close(gate[1]);
+    return;
+failed:
+    if (gate[0] >= 0) close(gate[0]);
+    if (gate[1] >= 0) close(gate[1]);
+    if (logfd >= 0) close(logfd);
+    if (nullfd >= 0) close(nullfd);
+    if (wd >= 0) close(wd);
+    unlinkat(dir, OTA_INSTALL_LOCK, 0);
+    close(dir);
+    ota_error(fd);
+}
+
 static void handle_client(int fd)
 {
-    char buf[HEADER_MAX + BODY_MAX + 1];
+    char buf[HEADER_MAX + OTA_VERIFY_MAX + 1];
     size_t used = 0;
     char *boundary;
     long long deadline = ak_mono_ms() + REQUEST_MS;
     buf[0] = '\0';
 
-    while (!(boundary = strstr(buf, "\r\n\r\n"))) {
+    while (!(boundary = find_header_boundary(buf, used))) {
         if (used >= HEADER_MAX) {
             respond(fd, 431, "Request Header Fields Too Large", NULL,
                     "{\"error\":\"header_too_large\"}\n");
@@ -343,6 +792,7 @@ static void handle_client(int fd)
         if (recv_more(fd, buf, &used, HEADER_MAX, deadline) != 0) return;
     }
     size_t header_bytes = (size_t)(boundary - buf) + 4;
+    if (memchr(buf, '\0', header_bytes)) { bad_request(fd); return; }
     char *body = buf + header_bytes;
     /* In-place splitting of headers; body and auth pointers stay in buf. */
     char *line_end = strstr(buf, "\r\n");
@@ -361,8 +811,10 @@ static void handle_client(int fd)
         return;
     }
 
+    int upload = !strcmp(path, "/api/update/upload") && !strcmp(method, "POST");
+    int verify = !strcmp(path, "/api/update/verify") && !strcmp(method, "POST");
     char *auth = NULL;
-    int have_len = 0, have_type = 0, json_type = 0;
+    int have_len = 0, have_type = 0, json_type = 0, binary_type = 0;
     size_t length = 0;
     char *line = line_end + 2;
     while (line <= boundary && *line != '\r') {
@@ -388,7 +840,7 @@ static void handle_client(int fd)
         } else if (!strcasecmp(line, "Content-Length")) {
             if (have_len) { bad_request(fd); return; }
             have_len = 1;
-            int rc = parse_length(value, &length);
+            int rc = parse_length(value, &length, upload ? OTA_SIZE : verify ? OTA_VERIFY_MAX : BODY_MAX);
             if (rc < 0) { bad_request(fd); return; }
             if (rc > 0) {
                 respond(fd, 413, "Payload Too Large", NULL, "{\"error\":\"body_too_large\"}\n");
@@ -400,6 +852,7 @@ static void handle_client(int fd)
             char *semi = strchr(value, ';');
             if (semi) *semi = '\0';
             json_type = !strcasecmp(trim_header(value), "application/json");
+            binary_type = !strcasecmp(trim_header(value), "application/octet-stream");
         } else if (!strcasecmp(line, "Transfer-Encoding")) {
             bad_request(fd);
             return;
@@ -409,9 +862,113 @@ static void handle_client(int fd)
         }
         line = line_end + 2;
     }
+    /* Public read-only firmware release discovery. Do not expose build
+     * metadata, credentials, config or any action without authorization. */
+    if (!strcmp(path, "/api/version")) {
+        if (strcmp(method, "GET")) {
+            respond(fd, 405, "Method Not Allowed", "Allow: GET\r\n",
+                    "{\"error\":\"method_not_allowed\"}\n");
+            return;
+        }
+        if (length || used != header_bytes) { bad_request(fd); return; }
+        respond(fd, 200, "OK", NULL,
+                "{\"version\":\"" LSC_FIRMWARE_VERSION "\"}\n");
+        return;
+    }
     if (!authorized(auth)) {
         respond(fd, 401, "Unauthorized", "WWW-Authenticate: Bearer\r\n",
                 "{\"error\":\"unauthorized\"}\n");
+        return;
+    }
+    if (!strcmp(path, "/api/update/install")) {
+        if (strcmp(method, "POST")) {
+            respond(fd, 405, "Method Not Allowed", "Allow: POST\r\n",
+                    "{\"error\":\"method_not_allowed\"}\n");
+            return;
+        }
+        if (!have_len || !json_type) { bad_request(fd); return; }
+        while (used < header_bytes + length) {
+            if (recv_more(fd, buf, &used, header_bytes + length, deadline)) return;
+        }
+        if (used != header_bytes + length) { bad_request(fd); return; }
+        const char dry[] = "{\"confirm\":\"dry-run\"}";
+        const char install[] = "{\"confirm\":\"install\"}";
+        if (length == sizeof(dry)-1 && !memcmp(body, dry, length))
+            ota_launch(fd, 1);
+        else if (length == sizeof(install)-1 && !memcmp(body, install, length))
+            ota_launch(fd, 0);
+        else bad_request(fd);
+        return;
+    }
+    if ((!strcmp(path, "/api/update/upload") ||
+         !strcmp(path, "/api/update/verify")) && ota_busy()) {
+        respond(fd, 409, "Conflict", NULL, "{\"error\":\"installer_busy\"}\n");
+        return;
+    }
+    if (!strcmp(path, "/api/update/status")) {
+        if (strcmp(method, "GET")) {
+            respond(fd, 405, "Method Not Allowed", "Allow: GET\r\n",
+                    "{\"error\":\"method_not_allowed\"}\n");
+            return;
+        }
+        if (length || used != header_bytes) { bad_request(fd); return; }
+        ota_get_status(fd);
+        return;
+    }
+    if (!strcmp(path, "/api/update/verify")) {
+        if (!g_ota_staging) {
+            respond(fd, 403, "Forbidden", NULL, "{\"error\":\"ota_staging_disabled\"}\n");
+            return;
+        }
+        if (!verify) {
+            respond(fd, 405, "Method Not Allowed", "Allow: POST\r\n",
+                    "{\"error\":\"method_not_allowed\"}\n");
+            return;
+        }
+        if (!have_len) {
+            respond(fd, 411, "Length Required", NULL, "{\"error\":\"length_required\"}\n");
+            return;
+        }
+        if (!binary_type) {
+            respond(fd, 415, "Unsupported Media Type", NULL, "{\"error\":\"expected_octet_stream\"}\n");
+            return;
+        }
+        if (length <= OTA_SIGNATURE_BYTES) { bad_request(fd); return; }
+        while (used < header_bytes + length) {
+            if (recv_more(fd, buf, &used, header_bytes + length, deadline) != 0) return;
+        }
+        if (used != header_bytes + length) { bad_request(fd); return; }
+        ota_verify_stage(fd, (const uint8_t *)body, length);
+        return;
+    }
+    if (!strcmp(path, "/api/update/upload")) {
+        if (!g_ota_staging) {
+            respond(fd, 403, "Forbidden", NULL, "{\"error\":\"ota_staging_disabled\"}\n");
+            return;
+        }
+        if (!strcmp(method, "DELETE")) {
+            if (length || used != header_bytes) { bad_request(fd); return; }
+            ota_delete(fd);
+            return;
+        }
+        if (!upload) {
+            respond(fd, 405, "Method Not Allowed", "Allow: POST, DELETE\r\n",
+                    "{\"error\":\"method_not_allowed\"}\n");
+            return;
+        }
+        if (!have_len) {
+            respond(fd, 411, "Length Required", NULL, "{\"error\":\"length_required\"}\n");
+            return;
+        }
+        if (!binary_type) {
+            respond(fd, 415, "Unsupported Media Type", NULL, "{\"error\":\"expected_octet_stream\"}\n");
+            return;
+        }
+        if (length != OTA_SIZE || used - header_bytes > length) {
+            respond(fd, 400, "Bad Request", NULL, "{\"error\":\"expected_5242880_bytes\"}\n");
+            return;
+        }
+        ota_upload(fd, body, used - header_bytes);
         return;
     }
     if (strcmp(path, "/api/night")) {
@@ -439,7 +996,7 @@ static void handle_client(int fd)
     while (used < header_bytes + length) {
         if (recv_more(fd, buf, &used, header_bytes + length, deadline) != 0) return;
     }
-    if (used != header_bytes + length) { bad_request(fd); return; }
+    if (used != header_bytes + length || memchr(body, '\0', length)) { bad_request(fd); return; }
     night_override_t mode;
     if (parse_mode(body, &mode) != 0) {
         respond(fd, 400, "Bad Request", NULL,
@@ -580,6 +1137,15 @@ static void *http_loop(void *arg)
         if (open_listener() != 0) return NULL;
     }
     while (running()) {
+        if (g_ota_child > 0) {
+            int status;
+            pid_t finished = waitpid(g_ota_child, &status, WNOHANG);
+            if (finished == g_ota_child) {
+                /* Normal dry-run removes its lock. If the worker crashed
+                 * or exec failed, retain the lock for local inspection. */
+                g_ota_child = -1;
+            }
+        }
         struct pollfd p = { .fd = g_listener, .events = POLLIN };
         int n = poll(&p, 1, 200);
         if (n < 0 && errno == EINTR) continue;

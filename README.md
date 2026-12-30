@@ -1,6 +1,6 @@
 # LSC Smart Connect — Custom Firmware (AK3918AV130)
 
-[![Release](https://img.shields.io/badge/release-v1.3.1-blue)](https://git.uzurka.fr/uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/tag/v1.3.1)
+[![Release](https://img.shields.io/badge/release-v1.4.0-blue)](https://github.com/Uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/tag/v1.4.0)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![SoC](https://img.shields.io/badge/SoC-Anyka%20AK3918AV130-orange.svg)]()
 [![Video](https://img.shields.io/badge/video-1080p%20H.264-green.svg)]()
@@ -14,7 +14,7 @@ This repository is an independently maintained fork of [FluxAlchemist's original
 
 ![Camera front and PCB](images/1.jpg)
 
-**Latest release:** [v1.3.1 — RTSP/TCP stream integrity fix](https://git.uzurka.fr/uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/tag/v1.3.1)
+**Latest release:** [v1.4.0 — Signed OTA updates](https://github.com/Uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/tag/v1.4.0)
 
 ## Features
 
@@ -137,17 +137,17 @@ For upgrades from an earlier release of this fork, use the original stock APP ba
 
 ### 1. Download and verify the release
 
-Download the two assets from [v1.3.1](https://git.uzurka.fr/uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/tag/v1.3.1):
+Download the two assets from [v1.3.1](https://github.com/Uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/tag/v1.4.0):
 
-- `ak_rtsp_firmware_v1.3.1.squashfs`
-- `ak_rtsp_firmware_v1.3.1.squashfs.sha256`
+- `ak_rtsp_firmware_v1.4.0.squashfs`
+- `ak_rtsp_firmware_v1.4.0.squashfs.sha256`
 
 On your PC, in the download directory:
 
 ```bash
-sha256sum -c ak_rtsp_firmware_v1.3.1.squashfs.sha256
-stat -c '%s bytes' ak_rtsp_firmware_v1.3.1.squashfs
-md5sum ak_rtsp_firmware_v1.3.1.squashfs
+sha256sum -c ak_rtsp_firmware_v1.4.0.squashfs.sha256
+stat -c '%s bytes' ak_rtsp_firmware_v1.4.0.squashfs
+md5sum ak_rtsp_firmware_v1.4.0.squashfs
 ```
 
 The SHA-256 verification must report `OK`; the image must be exactly 5,242,880 bytes. Record the MD5 printed on your PC to compare with the transferred file on the camera.
@@ -166,14 +166,14 @@ On the authorized camera shell, with the SD card mounted at `/mnt`:
 ls -l /dev/mtd7
 cat /proc/mtd
 chmod +x /mnt/flash_tool
-md5sum /mnt/ak_rtsp_firmware_v1.3.1.squashfs
-stat -c '%s bytes' /mnt/ak_rtsp_firmware_v1.3.1.squashfs
+md5sum /mnt/ak_rtsp_firmware_v1.4.0.squashfs
+stat -c '%s bytes' /mnt/ak_rtsp_firmware_v1.4.0.squashfs
 ```
 
 Confirm the image MD5 and size against the values above. Confirm that `/dev/mtd7` is the character device for the APP partition. Verify that the recovery tools and original backup are available before continuing.
 
 ```sh
-/mnt/flash_tool /mnt/ak_rtsp_firmware_v1.3.1.squashfs /dev/mtd7
+/mnt/flash_tool /mnt/ak_rtsp_firmware_v1.4.0.squashfs /dev/mtd7
 echo "Exit code: $?"
 ```
 

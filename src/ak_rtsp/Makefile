@@ -52,6 +52,14 @@ SRCS    = main.c \
           $(wildcard ../smolrtsp/src/writer/*.c) \
           $(wildcard ../smolrtsp/src/transport/*.c) \
           ../smolrtsp/src/nal/h264.c
+CFLAGS += -Ivendor/monocypher/src \
+          -Ivendor/monocypher/src/optional
+
+SRCS += vendor/monocypher/src/monocypher.c \
+        vendor/monocypher/src/optional/monocypher-ed25519.c
+
+http.o: ota_verify.h ota_public_key.h
+
 OBJS    = $(SRCS:.c=.o) $(ASM_SRCS:.S=.o)
 
 all: $(TARGET) $(TARGET_DBG) $(TARGET_HOOK) $(TARGET_TOOL) $(TARGET_DIV0)
@@ -149,3 +157,5 @@ upload: $(TARGET) $(TARGET_DBG) $(TARGET_HOOK) $(TARGET_TOOL) $(TARGET_DIV0)
 	curl -T $(FLASH_SCRIPTS)/start_rtsp.sh ftp://$(CAMERA_IP)/mnt/ --user root:admin
 	curl -T $(FLASH_SCRIPTS)/install_with_flash_tool.sh ftp://$(CAMERA_IP)/mnt/ --user root:admin
 	curl -T $(FLASH_SCRIPTS)/quiet_and_flash_test.sh ftp://$(CAMERA_IP)/mnt/ --user root:admin
+
+http.o: release_version.h
