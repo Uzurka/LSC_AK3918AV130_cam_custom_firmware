@@ -1,20 +1,24 @@
 # LSC Smart Connect — Custom Firmware (AK3918AV130)
 
-[![Release](https://img.shields.io/badge/release-v1.4.0-blue)](https://github.com/Uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/tag/v1.4.0)
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/Uzurka/LSC_AK3918AV130_cam_custom_firmware)](https://github.com/Uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/latest)
+[![License](https://img.shields.io/github/license/Uzurka/LSC_AK3918AV130_cam_custom_firmware)](LICENSE)
 [![SoC](https://img.shields.io/badge/SoC-Anyka%20AK3918AV130-orange.svg)]()
 [![Video](https://img.shields.io/badge/video-1080p%20H.264-green.svg)]()
 [![Audio](https://img.shields.io/badge/audio-two--way-red.svg)]()
+[![OTA](https://img.shields.io/badge/OTA-signed-brightgreen.svg)](#ota-firmware-updates)
+[![Upstream](https://img.shields.io/badge/upstream-FluxAlchemist-blue.svg)](https://github.com/FluxAlchemist/LSC_AK3918AV130_cam_custom_firmware)
 
 Cloud-independent application firmware for the **LSC Smart Connect Smart Indoor IP Camera 1080p HD**, sold by Action (model `3215672.2`, SKU `SI B26101`), based on the Anyka AK3918AV130 SoC.
 
 The firmware replaces the stock Tuya cloud application with a lightweight native RTSP server, `ak_rtsp`, for local video surveillance and home automation. It retains the original kernel and hardware drivers and replaces the APP partition only.
 
-This repository is an independently maintained fork of [FluxAlchemist's original project](https://github.com/FluxAlchemist/LSC_AK3918AV130_cam_custom_firmware), with additional OSD, audio, RTSP and home automation improvements.
+This repository is an independently maintained fork of [FluxAlchemist's original project](https://github.com/FluxAlchemist/LSC_AK3918AV130_cam_custom_firmware). The upstream project established the hardware reverse engineering and native RTSP firmware foundation that made cloud-independent operation possible.
+
+This fork builds on that work with hardware OSD, RTSP reliability improvements, two-way audio, local management, Home Assistant integration and signed OTA firmware updates. Many thanks to FluxAlchemist for the original research and implementation.
 
 ![Camera front and PCB](images/1.jpg)
 
-**Latest release:** [v1.4.0 — Signed OTA updates](https://github.com/Uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/tag/v1.4.0)
+**Latest stable release:** [GitHub Releases](https://github.com/Uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/latest) · Signed OTA updates available since v1.4.0.
 
 ## Features
 
@@ -29,7 +33,11 @@ This repository is an independently maintained fork of [FluxAlchemist's original
 | Audio | 8 kHz mono linear PCM capture and G.711 RTSP speaker backchannel |
 | Intercom | Bidirectional audio with half-duplex echo suppression enabled by default |
 | Tuning | Local TCP interface (port 8091) for ISP, exposure, night mode and audio controls |
-| HTTP API | Optional bearer-token authenticated night-vision API for Home Assistant |
+| HTTP API | Optional bearer-token authenticated local management API |
+| OTA updates | Signed firmware updates distributed through GitHub Releases (since v1.4.0) |
+| Firmware integrity | SHA-256 checksums and signed OTA manifests |
+| Home Assistant | Dedicated integration for camera management and firmware updates |
+| Audio notifications | Configurable boot and Wi-Fi connection sounds |
 | Integrations | Frigate, go2rtc, Home Assistant and RTSP-compatible clients |
 | Deployment | Chunked 4 KiB MTD flash writer with immediate read-back verification and retry |
 
@@ -133,11 +141,13 @@ If the stock dump differs, stop. Investigate the differences and consider [build
 
 For upgrades from an earlier release of this fork, use the original stock APP backup for this comparison, not the currently installed custom APP image. Preserve your existing CONFIG backup. The release writes only the APP partition; existing settings in `/etc/config` are retained.
 
-## Installation
+## Initial installation (manual flash)
+
+Use this procedure for the initial installation from stock firmware. For compatible cameras already running this fork with OTA enabled, see [OTA firmware updates](#ota-firmware-updates).
 
 ### 1. Download and verify the release
 
-Download the two assets from [v1.3.1](https://github.com/Uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/tag/v1.4.0):
+Download the two assets from [v1.4.0](https://github.com/Uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/tag/v1.4.0):
 
 - `ak_rtsp_firmware_v1.4.0.squashfs`
 - `ak_rtsp_firmware_v1.4.0.squashfs.sha256`
@@ -197,6 +207,29 @@ ps | grep '[n]tpd'
 To verify the installed binary, compare its checksum with the MD5 of `bin/ak_rtsp` extracted from the verified release image.
 
 Allow time for network initialization and NTP synchronization. Use the RTSP and tuning interfaces below to check video, audio, OSD and day/night behavior.
+
+## OTA firmware updates
+
+Starting with v1.4.0, this fork supports signed over-the-air (OTA) firmware updates distributed through [GitHub Releases](https://github.com/Uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/latest).
+
+A signed OTA release includes three assets (v1.4.0 shown as an example):
+
+| Asset | Purpose |
+|---|---|
+| `ak_rtsp_firmware_v1.4.0.squashfs` | APP partition image |
+| `ak_rtsp_firmware_v1.4.0.squashfs.sha256` | SHA-256 checksum for image verification |
+| `ak_rtsp_firmware_v1.4.0.squashfs.manifest.signed` | Signed OTA manifest |
+
+OTA is intended for compatible cameras already running an OTA-capable version of this fork. It is not a replacement for the initial installation from stock firmware. Enable OTA on each camera before attempting an update, and retain the original stock firmware backup and a working recovery procedure.
+
+The signed manifest provides authenticity verification in addition to the image integrity check. Do not bypass signature or compatibility checks. Use only releases intended for this hardware revision.
+
+The dedicated Home Assistant integration supports firmware version reporting and updates on compatible cameras. Use the update entity when available and follow the instructions for the installed firmware and integration versions.
+
+> [!WARNING]
+> Ensure stable power and network connectivity before starting an update. Do not interrupt power during a flash operation. If an update fails, investigate before retrying or power-cycling; use the documented recovery procedure when necessary.
+
+The exact OTA commissioning procedure and configuration depend on the installed firmware version. Consult the corresponding release notes before enabling OTA.
 
 ## RTSP streaming
 
@@ -421,6 +454,12 @@ When running Frigate in a container, publish TCP 8554 if another system needs th
 
 ## Home Assistant
 
+### Dedicated camera integration
+
+The fork also provides a dedicated Home Assistant integration for camera management, including firmware version reporting and OTA updates on compatible cameras. The management integration complements the RTSP/go2rtc streaming setup below; it does not replace the video transport.
+
+### Frigate-based streaming and talkback
+
 For a central Frigate deployment, use the [Frigate Home Assistant integration](https://github.com/blakeblackshear/frigate-hass-integration) and configure its MQTT connection. Home Assistant and Frigate must be able to reach each other's required services.
 
 A single camera card can provide both surveillance and talkback using the original stream. Example for [Advanced Camera Card](https://github.com/dermotduffy/advanced-camera-card):
@@ -582,15 +621,34 @@ Additional work focused on H.264 parameter-set caching, IDR-based stream initial
 
 ## Credits & acknowledgements
 
-- **[FluxAlchemist](https://github.com/FluxAlchemist/LSC_AK3918AV130_cam_custom_firmware)** — original project, reverse engineering, hardware documentation and firmware foundation.
-- **[OpenIPC / SmolRTSP](https://github.com/OpenIPC/smolrtsp)** — lightweight RTSP library.
-- **[VGerris](https://github.com/VGerris/Anyka_ak3918_hacking_journey)** and **[Lawliet95](https://github.com/Lawliet95/ANYKA-Tuya-Hacking-Journey-AK3918v200EN080-v200)** — reference work on earlier Anyka generations.
+### Original project
 
-This fork is independently maintained and is not an official upstream release.
+Special thanks to **[FluxAlchemist](https://github.com/FluxAlchemist)**, the original author of the [LSC AK3918AV130 custom firmware](https://github.com/FluxAlchemist/LSC_AK3918AV130_cam_custom_firmware).
+
+The original reverse engineering, hardware research, documentation and firmware implementation made this fork possible.
+
+### Fork development and maintenance
+
+**[Uzurka](https://github.com/Uzurka)** — continued development, hardware testing, maintenance and release management, including:
+
+- Hardware OSD and Wi-Fi signal overlay improvements
+- RTSP/H.264 streaming reliability improvements
+- Audio handling, talkback and audio notifications
+- Night-vision controls and local HTTP API
+- Home Assistant integration
+- Signed OTA firmware updates
+
+### Third-party projects and research
+
+- **[OpenIPC / SmolRTSP](https://github.com/OpenIPC/smolrtsp)** — lightweight RTSP library.
+- **[VGerris](https://github.com/VGerris/Anyka_ak3918_hacking_journey)** — reference work on earlier Anyka generations.
+- **[Lawliet95](https://github.com/Lawliet95/ANYKA-Tuya-Hacking-Journey-AK3918v200EN080-v200)** — reference work on earlier Anyka generations.
+
+This fork is independently maintained and is not an official upstream release or an official LSC, Action or Tuya product.
 
 ## AI disclosure
 
-Development of this fork involved significant assistance from OpenAI's ChatGPT, including analysis of ARM disassembly and hardware ioctls, C implementation and debugging, OSD and DMA management, RTSP/H.264 improvements, audio handling, build/deployment procedures and technical documentation.
+Development of this fork involved significant assistance from OpenAI's ChatGPT, including analysis of ARM disassembly and hardware ioctls, C implementation and debugging, OSD and DMA management, RTSP/H.264 improvements, audio handling, OTA development, build/deployment procedures and technical documentation.
 
 Compilation, flashing, testing and functional validation were performed by the maintainer on physical LSC cameras. AI-assisted contributions may contain bugs or limitations despite hardware testing. This project has not undergone a formal security audit. The maintainer remains responsible for development decisions, code integration, testing and releases.
 
