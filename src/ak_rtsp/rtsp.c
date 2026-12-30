@@ -283,6 +283,149 @@ static void Client_drop(VSelf) {
 
 impl(SmolRTSP_Droppable, Client);
 
+/* Only media records use this writer. Keep the RTSP control writer
+ * unchanged. A TCP interleaved record must be sent in full, otherwise
+ * the next RTP/RTCP record can be mistaken for its unfinished payload.
+ */
+#define RTP_WRITE_TIMEOUT_MS 1000
+
+typedef int RtpFdWriter;
+
+static ssize_t rtp_fd_write_all(int fd, const char *data, size_t len)
+{
+    size_t off = 0;
+    unsigned shorts = 0, waits = 0;
+    long long deadline = 0;
+
+    while (off < len) {
+        if (deadline && ak_mono_ms() >= deadline) {
+            errno = ETIMEDOUT;
+            goto failed;
+        }
+
+        ssize_t n = write(fd, data + off, len - off);
+        if (n > 0) {
+            if ((size_t)n < len - off) {
+                shorts++;
+                if (!deadline)
+                    deadline = ak_mono_ms() + RTP_WRITE_TIMEOUT_MS;
+            }
+            off += (size_t)n;
+            continue;
+        }
+
+        if (n == 0) {
+            errno = EPIPE;
+            goto failed;
+        }
+
+        int saved = errno;
+        if (saved != EINTR && saved != EAGAIN && saved != EWOULDBLOCK) {
+            errno = saved;
+            goto failed;
+        }
+
+        if (!deadline)
+            deadline = ak_mono_ms() + RTP_WRITE_TIMEOUT_MS;
+        if (saved == EINTR)
+            continue;
+
+        long long remaining = deadline - ak_mono_ms();
+        if (remaining <= 0) {
+            errno = ETIMEDOUT;
+            goto failed;
+        }
+
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+        waits++;
+        int rc = poll(&pfd, 1, (int)remaining);
+        if (rc < 0 && errno == EINTR)
+            continue;
+        if (rc < 0)
+            goto failed;
+        if (rc == 0) {
+            errno = ETIMEDOUT;
+            goto failed;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            errno = EPIPE;
+            goto failed;
+        }
+    }
+
+    if (shorts || waits) {
+        printf("[rtp-tx] recovered partial=%u waits=%u bytes=%zu\n",
+               shorts, waits, len);
+        fflush(stdout);
+    }
+    return (ssize_t)off;
+
+failed: {
+        int saved = errno;
+        /* Do not send further records on this potentially desynchronized
+         * connection. handle_client() will observe shutdown and close it.
+         */
+        shutdown(fd, SHUT_RDWR);
+        printf("[rtp-tx] aborted at %zu/%zu bytes: errno=%d\n",
+               off, len, saved);
+        fflush(stdout);
+        errno = saved;
+        return -1;
+    }
+}
+
+static ssize_t RtpFdWriter_write(VSelf, CharSlice99 data)
+{
+    VSELF(RtpFdWriter);
+    return rtp_fd_write_all(*self, data.ptr, data.len);
+}
+
+static void RtpFdWriter_lock(VSelf)
+{
+    VSELF(RtpFdWriter);
+    (void)self;
+}
+
+static void RtpFdWriter_unlock(VSelf)
+{
+    VSELF(RtpFdWriter);
+    (void)self;
+}
+
+static size_t RtpFdWriter_filled(VSelf)
+{
+    VSELF(RtpFdWriter);
+    (void)self;
+    return 0;
+}
+
+static int RtpFdWriter_vwritef(VSelf, const char *restrict fmt, va_list ap)
+{
+    VSELF(RtpFdWriter);
+    /* The interleaved TCP transport uses write(), not formatted output. */
+    (void)self;
+    (void)fmt;
+    (void)ap;
+    errno = ENOTSUP;
+    return -1;
+}
+
+static int RtpFdWriter_writef(VSelf, const char *restrict fmt, ...)
+{
+    VSELF(RtpFdWriter);
+    (void)self;
+    (void)fmt;
+    errno = ENOTSUP;
+    return -1;
+}
+
+impl(SmolRTSP_Writer, RtpFdWriter);
+
+static SmolRTSP_Writer rtp_fd_writer(int *fd)
+{
+    return DYN(RtpFdWriter, SmolRTSP_Writer, fd);
+}
+
 /* Generic per-track transport setup (used for both the video and audio
  * tracks — see setup_video_transport()/setup_audio_transport() below).
  * Creates the RtpTransport and its UDP fds (for UDP) but does NOT wrap it
@@ -313,7 +456,7 @@ static int setup_rtp_transport(Client *self, SmolRTSP_Context *ctx, const SmolRT
                    (int)interleaved->rtp_channel, (int)interleaved->rtcp_channel);
 
             SmolRTSP_Transport t = smolrtsp_transport_tcp(
-                SmolRTSP_Context_get_writer(ctx), interleaved->rtp_channel, 0);
+                rtp_fd_writer(&self->socket_fd), interleaved->rtp_channel, 0);
 
             *out_transport = SmolRTSP_RtpTransport_new(t, payload_ty, clock_rate);
 
