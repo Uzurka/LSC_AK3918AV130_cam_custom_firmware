@@ -6,6 +6,7 @@
 [![Video](https://img.shields.io/badge/video-1080p%20H.264-green.svg)]()
 [![Audio](https://img.shields.io/badge/audio-two--way-red.svg)]()
 [![OTA](https://img.shields.io/badge/OTA-signed-brightgreen.svg)](#ota-firmware-updates)
+[![Home Assistant](https://img.shields.io/badge/Home%20Assistant-custom%20integration-41BDF5?logo=homeassistant)](https://github.com/Uzurka/ha-lsc-AK3918AV130)
 [![Upstream](https://img.shields.io/badge/upstream-FluxAlchemist-blue.svg)](https://github.com/FluxAlchemist/LSC_AK3918AV130_cam_custom_firmware)
 
 Cloud-independent application firmware for the **LSC Smart Connect Smart Indoor IP Camera 1080p HD**, sold by Action (model `3215672.2`, SKU `SI B26101`), based on the Anyka AK3918AV130 SoC.
@@ -19,6 +20,8 @@ This fork builds on that work with hardware OSD, RTSP reliability improvements, 
 ![Camera front and PCB](images/1.jpg)
 
 **Latest stable release:** [GitHub Releases](https://github.com/Uzurka/LSC_AK3918AV130_cam_custom_firmware/releases/latest) · Signed OTA updates available since v1.4.0.
+
+**Home Assistant integration:** [ha-lsc-AK3918AV130](https://github.com/Uzurka/ha-lsc-AK3918AV130) — companion custom integration using the firmware’s local REST API.
 
 ## Features
 
@@ -36,7 +39,7 @@ This fork builds on that work with hardware OSD, RTSP reliability improvements, 
 | HTTP API | Optional bearer-token authenticated local management API |
 | OTA updates | Signed firmware updates distributed through GitHub Releases (since v1.4.0) |
 | Firmware integrity | SHA-256 checksums and signed OTA manifests |
-| Home Assistant | Dedicated integration for camera management and firmware updates |
+| Home Assistant | Dedicated [custom integration](https://github.com/Uzurka/ha-lsc-AK3918AV130) for local REST API management and firmware updates |
 | Audio notifications | Configurable boot and Wi-Fi connection sounds |
 | Integrations | Frigate, go2rtc, Home Assistant and RTSP-compatible clients |
 | Deployment | Chunked 4 KiB MTD flash writer with immediate read-back verification and retry |
@@ -224,7 +227,7 @@ OTA is intended for compatible cameras already running an OTA-capable version of
 
 The signed manifest provides authenticity verification in addition to the image integrity check. Do not bypass signature or compatibility checks. Use only releases intended for this hardware revision.
 
-The dedicated Home Assistant integration supports firmware version reporting and updates on compatible cameras. Use the update entity when available and follow the instructions for the installed firmware and integration versions.
+The dedicated Home Assistant integration, [ha-lsc-AK3918AV130](https://github.com/Uzurka/ha-lsc-AK3918AV130), supports firmware version reporting and updates on compatible cameras. Use the update entity when available and follow the instructions for the installed firmware and integration versions.
 
 > [!WARNING]
 > Ensure stable power and network connectivity before starting an update. Do not interrupt power during a flash operation. If an update fails, investigate before retrying or power-cycling; use the documented recovery procedure when necessary.
@@ -383,7 +386,7 @@ Live tuning changes are runtime-only; use the supported persistent configuration
 
 ### Local HTTP API
 
-The optional API provides a Home Assistant-friendly alternative to the TCP tuning socket. To enable it with automatic token generation, use `/etc/config/http.conf`:
+The optional REST API provides a Home Assistant-friendly alternative to the TCP tuning socket and is used by [ha-lsc-AK3918AV130](https://github.com/Uzurka/ha-lsc-AK3918AV130). To enable it with automatic token generation, use `/etc/config/http.conf`:
 
 ```ini
 enabled=1
@@ -456,7 +459,19 @@ When running Frigate in a container, publish TCP 8554 if another system needs th
 
 ### Dedicated camera integration
 
-The fork also provides a dedicated Home Assistant integration for camera management, including firmware version reporting and OTA updates on compatible cameras. The management integration complements the RTSP/go2rtc streaming setup below; it does not replace the video transport.
+The companion custom integration is maintained in a separate repository:
+
+**[ha-lsc-AK3918AV130](https://github.com/Uzurka/ha-lsc-AK3918AV130)**
+
+It communicates directly with the camera’s local REST API, without relying on the Tuya cloud or Frigate for camera management.
+
+- Local night-vision management.
+- Firmware version reporting.
+- Signed OTA firmware updates on compatible cameras with OTA enabled.
+
+Enable the [local HTTP API](#local-http-api) on each camera and use its bearer token when configuring the integration. Refer to the [integration repository](https://github.com/Uzurka/ha-lsc-AK3918AV130) for installation instructions, configuration and supported entities.
+
+The management integration complements the RTSP/go2rtc streaming setup below; it does not replace the video transport.
 
 ### Frigate-based streaming and talkback
 
@@ -635,7 +650,7 @@ The original reverse engineering, hardware research, documentation and firmware 
 - RTSP/H.264 streaming reliability improvements
 - Audio handling, talkback and audio notifications
 - Night-vision controls and local HTTP API
-- Home Assistant integration
+- Dedicated Home Assistant REST API integration ([ha-lsc-AK3918AV130](https://github.com/Uzurka/ha-lsc-AK3918AV130))
 - Signed OTA firmware updates
 
 ### Third-party projects and research
