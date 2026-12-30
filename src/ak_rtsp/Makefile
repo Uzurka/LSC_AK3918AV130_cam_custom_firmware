@@ -14,6 +14,7 @@ TARGET_DBG = isp_dump
 TARGET_HOOK = isp_hook.so
 TARGET_TOOL = flash_tool
 TARGET_DIV0 = patch_div0
+TARGET_OTA = ota_worker
 .DEFAULT_GOAL := all
 
 # -----------------------------------------------------------------------
@@ -30,7 +31,7 @@ TARGET_DIV0 = patch_div0
 BUILD_NUM_FILE := build_number.txt
 
 FORCE:
-.PHONY: FORCE all clean upload firmware
+.PHONY: FORCE all clean upload firmware release check-deps
 
 ASM_SRCS = arm_atomics.S
 SRCS    = main.c \
@@ -58,11 +59,32 @@ CFLAGS += -Ivendor/monocypher/src \
 SRCS += vendor/monocypher/src/monocypher.c \
         vendor/monocypher/src/optional/monocypher-ed25519.c
 
-http.o: ota_verify.h ota_public_key.h
+http.o: ota_verify.h ota_public_key.h ota_install.h
 
 OBJS    = $(SRCS:.c=.o) $(ASM_SRCS:.S=.o)
+OTA_OBJS = ota_worker.o arm_atomics.o \
+           vendor/monocypher/src/monocypher.o \
+           vendor/monocypher/src/optional/monocypher-ed25519.o
 
-all: $(TARGET) $(TARGET_DBG) $(TARGET_HOOK) $(TARGET_TOOL) $(TARGET_DIV0)
+# Fail before invoking the compiler if a fresh checkout lacks dependencies.
+REQUIRED_DEPS = ../smolrtsp/include/smolrtsp.h \
+                ../smolrtsp/build/_deps/slice99-src/slice99.h \
+                ../smolrtsp/build/_deps/datatype99-src/datatype99.h \
+                ../smolrtsp/build/_deps/interface99-src/interface99.h \
+                ../smolrtsp/build/_deps/metalang99-src/include/metalang99.h \
+                vendor/monocypher/src/monocypher.c \
+                vendor/monocypher/src/monocypher.h \
+                vendor/monocypher/src/optional/monocypher-ed25519.c \
+                vendor/monocypher/src/optional/monocypher-ed25519.h
+MISSING_DEPS = $(foreach f,$(REQUIRED_DEPS),$(if $(wildcard $(f)),,$(f)))
+
+all: $(TARGET) $(TARGET_DBG) $(TARGET_HOOK) $(TARGET_TOOL) $(TARGET_DIV0) $(TARGET_OTA)
+
+check-deps:
+	$(if $(strip $(MISSING_DEPS)),$(error Missing dependencies: $(MISSING_DEPS). See README building from source),@echo Build dependencies OK)
+
+$(sort $(OBJS) $(OTA_OBJS)): | check-deps
+ota_worker.o: ota_verify.h ota_public_key.h ota_install.h release_version.h
 
 # -----------------------------------------------------------------------
 # debug-dump — builds ak_rtsp with DEBUG_IOCTL_DUMP defined, so venc.c logs
@@ -114,6 +136,10 @@ $(TARGET_DIV0): patch_div0.c
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
+# ARMv5 requires the same atomic compatibility stubs as the main daemon.
+$(TARGET_OTA): $(OTA_OBJS)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
 %.o: %.S
 	$(CC) $(CFLAGS) -c -o $@ $<
 
@@ -127,7 +153,7 @@ version.o: version.c FORCE
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 clean:
-	-pwsh -NoProfile -NonInteractive -Command "$$ErrorActionPreference='SilentlyContinue'; Get-ChildItem -Path '.' -Filter '*.o' | Remove-Item -Force; Get-ChildItem -Path '../smolrtsp' -Recurse -Filter '*.o' | Remove-Item -Force; Remove-Item -Force '$(TARGET)','$(TARGET_DBG)','$(TARGET_HOOK)','$(TARGET_TOOL)','$(TARGET_DIV0)','version_info.h'; exit 0"
+	-pwsh -NoProfile -NonInteractive -Command "$$ErrorActionPreference='SilentlyContinue'; Get-ChildItem -Path '.' -Filter '*.o' | Remove-Item -Force; Get-ChildItem -Path '../smolrtsp','vendor/monocypher' -Recurse -Filter '*.o' | Remove-Item -Force; Remove-Item -Force '$(TARGET)','$(TARGET_DBG)','$(TARGET_HOOK)','$(TARGET_TOOL)','$(TARGET_DIV0)','$(TARGET_OTA)','version_info.h'; exit 0"
 
 # -----------------------------------------------------------------------
 # firmware — builds the flashable, timestamped APP squashfs image
@@ -138,8 +164,21 @@ clean:
 # partition — see docs/building_your_own_firmware.md for the full walkthrough
 # and what PATCHED/FW_DIR should point at.
 # -----------------------------------------------------------------------
-firmware: $(TARGET)
-	wsl -d Ubuntu -- bash -c 'cd "$$(wslpath "$(CURDIR)")" && bash build_firmware.sh'
+# Optional machine-local settings, using WSL paths or paths relative to src/ak_rtsp.
+# Do not commit build.local.mk (it may contain private local paths).
+-include build.local.mk
+
+APP_EXTRACTED ?=
+FW_DIR ?=
+BOOT_MP3 ?=
+WIFI_MP3 ?=
+OTA_SIGN_KEY ?=
+
+# firmware: timestamped, unsigned image + SHA-256
+# release: versioned image + SHA-256 + signed OTA manifest
+# No camera or GitHub operations are performed.
+firmware release: $(TARGET) $(TARGET_OTA) $(TARGET_TOOL)
+	wsl.exe --cd "$(CURDIR)" -- env "APP_EXTRACTED=$(APP_EXTRACTED)" "FW_DIR=$(FW_DIR)" "BOOT_MP3=$(BOOT_MP3)" "WIFI_MP3=$(WIFI_MP3)" "OTA_SIGN_KEY=$(OTA_SIGN_KEY)" "PACKAGE_MODE=$@" bash build_firmware.sh
 
 # Upload binary + launch script to camera over FTP.
 # CAMERA_IP is this project's own dev camera on its LAN — override it for yours,

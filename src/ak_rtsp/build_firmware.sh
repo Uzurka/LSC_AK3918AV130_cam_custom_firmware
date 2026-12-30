@@ -26,7 +26,6 @@ TEMPLATES="$SCRIPT_DIR/../../tools/firmware_patch_templates"
 
 APP_EXTRACTED="${APP_EXTRACTED:-$SCRIPT_DIR/app_extracted}"
 FW_DIR="${FW_DIR:-$SCRIPT_DIR}"
-PATCHED="$FW_DIR/app_patched"
 BINARY="$SCRIPT_DIR/ak_rtsp"
 
 if [ ! -d "$APP_EXTRACTED" ]; then
@@ -39,7 +38,32 @@ if [ ! -d "$APP_EXTRACTED" ]; then
     exit 1
 fi
 
+STOCK_VERSION="$(tr -d '\r\n' < "$APP_EXTRACTED/share/VERSION")"
+case "$STOCK_VERSION" in
+    6.2802.61.133|6.2802.78.158) ;;
+    *) echo "FATAL: unsupported stock APP version: $STOCK_VERSION" >&2; exit 1 ;;
+esac
+echo "Stock APP version: $STOCK_VERSION"
+
 mkdir -p "$FW_DIR"
+FW_DIR="$(cd "$FW_DIR" && pwd)"
+PATCHED="$FW_DIR/app_patched"
+# Refuse to accidentally mix the two stock releases in a reused build tree.
+BASE_MARKER="$FW_DIR/.lsc-stock-version"
+if [ -d "$PATCHED" ]; then
+    if [ "$(tr -d '\r\n' < "$PATCHED/share/VERSION")" != "$STOCK_VERSION" ]; then
+        echo "FATAL: app_patched uses a different stock version; choose a fresh FW_DIR." >&2
+        exit 1
+    fi
+    if [ -f "$BASE_MARKER" ] && [ "$(cat "$BASE_MARKER")" != "$STOCK_VERSION" ]; then
+        echo "FATAL: FW_DIR belongs to another stock version." >&2
+        exit 1
+    fi
+    if [ "$STOCK_VERSION" = 6.2802.78.158 ] && [ ! -f "$BASE_MARKER" ]; then
+        echo "FATAL: choose a fresh FW_DIR for the new base." >&2
+        exit 1
+    fi
+fi
 
 if [ ! -d "$PATCHED" ]; then
     echo "Creating app_patched/ from $APP_EXTRACTED..."
@@ -48,6 +72,7 @@ if [ ! -d "$PATCHED" ]; then
     echo "Applying de-Tuyafication patch..."
     rm -f "$PATCHED/bin/anyka_ipc"
     cp "$TEMPLATES/_ht_process.ini" "$PATCHED/local/_ht_process.ini"
+    printf "%s\n" "$STOCK_VERSION" > "$BASE_MARKER"
 else
     echo "app_patched/ already exists, re-using it."
 fi
@@ -58,6 +83,10 @@ install -m 0755 "$TEMPLATES/ak_rtsp_wrapper.sh" \
 
 install -m 0755 "$TEMPLATES/lsc_root_provision.sh" \
     "$PATCHED/sbin/lsc_root_provision.sh"
+
+if [ "$STOCK_VERSION" = 6.2802.78.158 ]; then
+    python3 "$SCRIPT_DIR/patch_stock_variant.py" "$APP_EXTRACTED" "$PATCHED"
+fi
 
 echo "Copying freshly built ak_rtsp binary into app_patched/bin/..."
 cp "$BINARY" "$PATCHED/bin/ak_rtsp"
@@ -121,14 +150,21 @@ rm -f new_app_gzip.squashfs
 mksquashfs app_patched new_app_gzip.squashfs -comp gzip -b 131072 -all-root -noappend -p "bin/ak_rtsp m 0755 0 0" -p "sbin/ota_worker m 0755 0 0"
 
 echo "Round-trip verifying..."
-rm -rf /tmp/rt_check
-unsquashfs -d /tmp/rt_check new_app_gzip.squashfs >/dev/null
+RT_CHECK="$(mktemp -d)"
+trap 'rm -rf "$RT_CHECK"' EXIT
+unsquashfs -d "$RT_CHECK/tree" new_app_gzip.squashfs >/dev/null
 if ! diff <(cd app_patched && find . -type f -exec md5sum {} \; | sort) \
-          <(cd /tmp/rt_check && find . -type f -exec md5sum {} \; | sort); then
+          <(cd "$RT_CHECK/tree" && find . -type f -exec md5sum {} \; | sort); then
     echo "FATAL: round-trip verification mismatch, aborting." >&2
     exit 1
 fi
-rm -rf /tmp/rt_check
+rm -rf "$RT_CHECK"
+trap - EXIT
 echo "Round-trip verify OK."
 
-bash "$SCRIPT_DIR/../../tools/flash_scripts/pad_build.sh" "$FW_DIR/new_app_gzip.squashfs"
+if [ -n "${PACKAGE_MODE:-}" ]; then
+    python3 "$SCRIPT_DIR/package_firmware.py" "$PACKAGE_MODE" "$FW_DIR/new_app_gzip.squashfs"
+else
+    # Retain the original direct bash build_firmware.sh workflow.
+    bash "$SCRIPT_DIR/../../tools/flash_scripts/pad_build.sh" "$FW_DIR/new_app_gzip.squashfs"
+fi
