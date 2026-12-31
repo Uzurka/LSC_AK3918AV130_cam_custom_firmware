@@ -24,6 +24,7 @@
 #include "audio.h"
 #include "rtsp.h"
 #include "ak_time.h"
+#include "image_quality.h"
 
 
 /* H.264 parameter-set cache for the single VENC channel. */
@@ -860,7 +861,9 @@ void drain_venc_ring(void)
         if (data)
             h264_scan(data, (size_t)req.len);
 
-        ioctl(g_chn0_fd, VENC_IOCTL_RELEASE_STREAM, &req);
+        int valid = data != NULL;
+        if (ioctl(g_chn0_fd, VENC_IOCTL_RELEASE_STREAM, &req) == 0 && valid)
+            image_quality_frame_ok();
     }
 }
 
@@ -948,6 +951,7 @@ static int send_video_frame(Client *client)
         perror("VENC_IOCTL_RELEASE_STREAM");
         return -1;
     }
+    image_quality_frame_ok();
     return 0;
 }
 

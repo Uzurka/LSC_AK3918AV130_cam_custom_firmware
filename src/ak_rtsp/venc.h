@@ -1,5 +1,11 @@
 #pragma once
 
+/* Set startup policy before starting any thread/device.
+ * Getters report requested VBR+ values, not hardware readback. */
+void venc_select_quality(unsigned max_kbps, unsigned maxqp);
+unsigned venc_get_max_kbps(void);
+unsigned venc_get_maxqp(void);
+
 /* Clear stale VENC channel state left by a previously killed anyka_ipc.
  * Safe to call unconditionally — if channel is already clean it's a no-op. */
 void venc_reset_stale_channel(void);

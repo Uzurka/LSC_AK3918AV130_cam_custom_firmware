@@ -35,6 +35,7 @@ FORCE:
 
 ASM_SRCS = arm_atomics.S
 SRCS    = main.c \
+          image_quality.c \
           isp.c \
           osd.c \
           vi.c \
@@ -58,6 +59,10 @@ CFLAGS += -Ivendor/monocypher/src \
 
 SRCS += vendor/monocypher/src/monocypher.c \
         vendor/monocypher/src/optional/monocypher-ed25519.c
+
+main.o rtsp.o image_quality.o: image_quality.h
+main.o isp.o: isp.h
+main.o venc.o: venc.h
 
 http.o: ota_verify.h ota_public_key.h ota_install.h
 

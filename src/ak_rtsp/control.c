@@ -17,6 +17,7 @@
 #include "control.h"
 #include "http.h"
 #include "audio.h"
+#include "venc.h"
 
 #define CONTROL_PORT 8091
 
@@ -169,12 +170,27 @@ static void do_list(int fd)
      * already-created encoder channel without a DEACTIVATE/CREATE_ENC
      * cycle. Reported for visibility only. */
     reply(fd, "venc.minqp=28 (read-only)");
-    reply(fd, "venc.maxqp=43 (read-only)");
+    reply(fd, "venc.maxqp=%u (requested VBR+, read-only)", venc_get_maxqp());
+    reply(fd, "venc.max_kbps=%u (requested, read-only)", venc_get_max_kbps());
     reply(fd, ".");
 }
 
 static void do_get(int fd, const char *param)
 {
+    if (!strcmp(param, "isp.quality")) {
+        char report[4096];
+        if (isp_quality_report(report, sizeof(report)) != 0) {
+            reply(fd, "ERR isp.quality: %s", strerror(errno));
+            return;
+        }
+        char *save = NULL;
+        for (char *line = strtok_r(report, "\n", &save); line;
+             line = strtok_r(NULL, "\n", &save))
+            reply(fd, "%s", line);
+        reply(fd, ".");
+        return;
+    }
+
     ae_tuning_t    a; ae_get_tuning(&a);
     night_tuning_t n; night_get_tuning(&n);
 
@@ -209,7 +225,8 @@ static void do_get(int fd, const char *param)
     }
     else if (!strcmp(param, "audio.mic_gain"))        reply(fd, "audio.mic_gain=%d", audio_get_mic_gain());
     else if (!strcmp(param, "venc.minqp"))            reply(fd, "venc.minqp=28 (read-only)");
-    else if (!strcmp(param, "venc.maxqp"))            reply(fd, "venc.maxqp=43 (read-only)");
+    else if (!strcmp(param, "venc.maxqp"))            reply(fd, "venc.maxqp=%u (requested VBR+, read-only)", venc_get_maxqp());
+    else if (!strcmp(param, "venc.max_kbps"))         reply(fd, "venc.max_kbps=%u (requested, read-only)", venc_get_max_kbps());
     else                                              reply(fd, "ERR unknown param %s", param);
 }
 
@@ -217,6 +234,23 @@ static void do_set(int fd, const char *param, const char *value)
 {
     ae_tuning_t    a; ae_get_tuning(&a);
     night_tuning_t n; night_get_tuning(&n);
+
+    if (!strcmp(param, "isp.awb")) {
+        int automatic;
+        if (!strcmp(value, "auto")) automatic = 1;
+        else if (!strcmp(value, "manual")) automatic = 0;
+        else { reply(fd, "ERR isp.awb must be auto or manual"); return; }
+        if (isp_set_awb_experimental(automatic) != 0) {
+            reply(fd, "ERR isp.awb (day profile required): %s", strerror(errno));
+            return;
+        }
+        reply(fd, "OK isp.awb=%s (until day/night reload or restart)", value);
+        return;
+    }
+    if (!strcmp(param, "isp.quality")) {
+        reply(fd, "ERR isp.quality is read-only");
+        return;
+    }
 
     if (!strcmp(param, "ae.stable_range")) {
         a.stable_range = atoi(value);
@@ -334,7 +368,9 @@ static void do_set(int fd, const char *param, const char *value)
         if (v < 0 || v > 7) { reply(fd, "ERR audio.mic_gain range [0,7]"); return; }
         if (audio_set_mic_gain(v) != 0) { reply(fd, "ERR set mic gain failed"); return; }
         reply(fd, "OK audio.mic_gain=%d", v);
-    } else if (!strcmp(param, "venc.minqp") || !strcmp(param, "venc.maxqp")) {
+    } else if (!strcmp(param, "venc.max_kbps") || !strcmp(param, "venc.maxqp")) {
+        reply(fd, "ERR %s is startup-only; use /etc/config/image_quality.conf and restart", param);
+    } else if (!strcmp(param, "venc.minqp")) {
         reply(fd, "ERR %s is read-only in this version "
                   "(requires an encoder restart, not yet implemented)", param);
     } else {

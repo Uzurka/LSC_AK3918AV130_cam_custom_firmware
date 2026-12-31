@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <stddef.h>
 
 #include "ak_rtsp.h"
@@ -25,6 +26,27 @@
 #define AKDUMP_WRITE(fd, ptr, len) write((fd), (ptr), (len))
 #include "venc_dump.h"
 #endif
+
+/* Keep conservative defaults until startup policy is selected. Only the
+ * tested high-level VBR+ fields change; no live reconfiguration. */
+static unsigned g_venc_max_kbps = 1536;
+static unsigned g_venc_maxqp = 43;
+
+void venc_select_quality(unsigned max_kbps, unsigned maxqp)
+{
+    g_venc_max_kbps = (max_kbps == 2304 || max_kbps == 3072) ? max_kbps : 1536;
+    g_venc_maxqp = maxqp == 36 ? 36 : 43;
+}
+
+unsigned venc_get_max_kbps(void)
+{
+    return g_venc_max_kbps;
+}
+
+unsigned venc_get_maxqp(void)
+{
+    return g_venc_maxqp;
+}
 
 /* -------------------------------------------------------------------------
  * Reset stale venc channel state left by a previously killed anyka_ipc.
@@ -230,8 +252,11 @@ int venc_create_encoder(void)
     req.enc.max_fps          = 0;    /* stock sends 0 for both channels (isp_hook_n.log) */
     req.enc.enc_level        = 40;   /* H.264 Level 4.0 */
     req.enc.qp_or_kbps       = 28;   /* VBR+: minqp (stock isp_hook_n.log capture) */
-    req.enc.qp2              = 43;   /* VBR+: maxqp */
-    req.enc.max_kbps_vbrp    = 1536; /* VBR+: max_kbps */
+    /* Only the high-level VBR+ ceiling is experimental. Keep the
+     * hardware-confirmed rc sub-struct below byte-exact. The driver
+     * may still clamp/override this value; measure the output slices. */
+    req.enc.qp2              = venc_get_maxqp(); /* VBR+: requested maxqp */
+    req.enc.max_kbps_vbrp    = venc_get_max_kbps(); /* VBR+: max_kbps */
     req.enc.initqp_vbrp      = 99;   /* VBR+: initqp — the "99" belongs here, not qp_or_kbps */
     req.smart.smart_mode     = 0;
     req.smart.smart_goplen   = 100;

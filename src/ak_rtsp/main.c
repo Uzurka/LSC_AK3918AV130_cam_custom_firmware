@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -28,6 +29,7 @@
 #include "rtsp.h"
 #include "version.h"
 #include "osd.h"
+#include "image_quality.h"
 
 /* -------------------------------------------------------------------------
  * Frame grab — triggered by SIGUSR1
@@ -172,6 +174,7 @@ static void close_devices(void)
     if (g_vid_sub  >= 0) close(g_vid_sub);
     if (g_vid_main >= 0) close(g_vid_main);
     if (g_subdev   >= 0) close(g_subdev);
+    isp_3dnr_release();
     if (g_isp_fd   >= 0) close(g_isp_fd);
 }
 
@@ -195,7 +198,7 @@ static void close_devices(void)
  *
  * Init sequence:
  *   venc_reset_stale_channel  — clear any state left by a killed anyka_ipc
- *   open_devices              — open all /dev/* nodes
+ *   open_devices              — open all device nodes under /dev
  *   isp_load_sensor_conf      — program GC20C3 I2C registers
  *   isp_pipeline_init         — program 24 ISP image-pipeline modules
  *   venc_reset_stale_channel  — clear any state left by a killed anyka_ipc
@@ -222,12 +225,6 @@ static void close_devices(void)
  * ------------------------------------------------------------------------- */
 int main(int argc, char **argv)
 {
-    /* Very first thing: tees stdout so the TCP tuning server's debug log
-     * view gets the FULL boot log (ISP/VI/VENC init, not just ae/night's
-     * own printf calls). See control.c for why this is a stdout tee rather
-     * than per-callsite logging changes. */
-    control_start();
-
     int         server_fd         = -1;
     int         exit_code         = 0;
     int         no_isp_init       = 0;
@@ -240,6 +237,18 @@ int main(int argc, char **argv)
             grab_then_exit = argv[++i];
         }
     }
+
+    /* Diagnostic modes do not complete normal encoder consumption and must
+     * not arm the durable quality guard. Use the conservative hardware path. */
+    struct image_quality quality = {0, 0, 1536, 43};
+    if (!no_isp_init && !grab_then_exit)
+        quality = image_quality_start();
+    venc_select_quality(quality.max_kbps, quality.maxqp);
+    isp_set_day_awb_policy(quality.awb_day);
+
+    /* Tee stdout before hardware initialization so tuning clients can see
+     * the full ISP/VI/VENC boot log. Policy is immutable before threads start. */
+    control_start();
 
     print_build_info();
 
@@ -310,6 +319,14 @@ int main(int argc, char **argv)
      * ae.c. */
     if (ae_init_isp_params()     < 0) goto err;
 
+    /* The startup guard was synced before touching hardware. If allocation
+     * or its independent reference check fails, abort rather than STREAMON
+     * with partially programmed DMA. The next startup selects fallback. */
+    if (quality.nr3d && isp_3dnr_prepare_experimental() != 0) {
+        perror("[isp-3dnr] allocation failed; next startup uses fallback");
+        goto err;
+    }
+
     ircut_init();
     if (vi_set_channel_attr()    < 0) goto err;
     if (vi_start_capture()       < 0) goto err;
@@ -334,6 +351,7 @@ int main(int argc, char **argv)
     if (venc_create_encoder()    < 0) goto err;
     if (venc_bind_vi()           < 0) goto err;
     if (venc_activate()          < 0) goto err;
+    isp_quality_set_ready(1);
 
     night_start();  /* needs AE samples flowing, so start after ae_start() */
 

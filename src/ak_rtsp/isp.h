@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <stddef.h>
 
 /* Load the GC20C3 sensor I2C register table from /tmp/sensor_isp.conf and
  * program it into the sensor via ioctl on /dev/v4l-subdev0. */
@@ -70,3 +71,17 @@ int isp_set_sharpness(int value);
  * slider move computes its delta against the freshly-loaded calibration,
  * not a stale one captured before the reload. See isp.c for detail. */
 void isp_reset_picture_baselines(void);
+
+/* Startup-only day WB policy; applied on every day profile load.
+ * Night keeps the calibrated stock night profile. */
+void isp_set_day_awb_policy(int auto_mode);
+
+/* Quality diagnostics and temporary day-only manual/auto A/B test.
+ * Only active after the video pipeline is ready; profile reload restores policy. */
+void isp_quality_set_ready(int ready);
+int isp_quality_report(char *out, size_t cap);
+int isp_set_awb_experimental(int auto_mode);
+
+/* Startup-only 3DNR DMA experiment. No live remapping. */
+int isp_3dnr_prepare_experimental(void);
+void isp_3dnr_release(void);

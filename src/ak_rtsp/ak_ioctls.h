@@ -31,6 +31,18 @@
 /* WB — white balance (0x7e0-byte struct) */
 #define ISP_INNER_SET_WB           0x80044986  /* AK_ISP_set_wb_attr       @ 0x00145758   */
 #define ISP_INNER_GET_WB           0x80044987  /* AK_ISP_get_wb_attr                      */
+/* Getter commands and payload sizes verified against stock 6.2802.78.158
+ * anyka_ipc and ak_isp.ko (NOT the ioctl's encoded 4-byte pointer size). */
+#define ISP_INNER_GET_AWB_EX       0x80044974  /* 5124 bytes */
+#define ISP_INNER_GET_AWB_CALIB    0x80044989  /* 64 bytes */
+#define ISP_INNER_GET_AWB_STAT     0x80044959  /* 9376 bytes */
+#define ISP_INNER_GET_AWB_RUN_INFO 0x80044990  /* 64 bytes */
+#define ISP_INNER_GET_NR1          0x8004490b  /* 3064 bytes */
+#define ISP_INNER_GET_NR2          0x8004492c  /* 992 bytes */
+#define ISP_INNER_GET_UVNR         0x8004497e  /* 720 bytes */
+#define ISP_INNER_GET_3D_NR        0x80044930  /* 7180 bytes */
+#define ISP_INNER_GET_3D_NR_REF    0x80044968  /* 24 bytes: DMA regions */
+#define ISP_INNER_GET_3D_NR_SIZE   0x80044985  /* 12 bytes */
 
 /* Frame rate config */
 #define ISP_INNER_SET_FRAME_RATE   0x4004494e  /* AK_ISP_set_frame_rate    @ 0x00145730   */

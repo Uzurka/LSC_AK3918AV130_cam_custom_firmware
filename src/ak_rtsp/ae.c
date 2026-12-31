@@ -32,7 +32,7 @@
  * sensor_isp.conf (module 0x13, offset +0x7e4) — see isp.c.
  *
  * WB struct: 0x7e0 bytes, layout confirmed by Ghidra (ak_vpss_set_mwb_attr).
- *   bytes  8-11: wb_type=1 (MANUAL)
+ *   bytes  8-11: wb_type=0 (MANUAL); 1=AUTO (verified in ak_isp_fast_awb_work)
  *   bytes 12-13: R_gain u16 (256=1x) = 460 (1.80x)
  *   bytes 14-15: G_gain u16 (256=1x) = 256 (reference)
  *   bytes 16-17: B_gain u16 (256=1x) = 504 (1.97x)
@@ -208,10 +208,8 @@ int ae_init_isp_params(void)
                pub2[0], pub2[1], pub2[8], pub2[9], pub2[10], pub2[11]);
     }
 
-    /* Manual WB — fixes blue cast. Day gains; night.c switches to neutral
-     * gains when it engages night mode. */
-    if (isp_set_wb_manual(460, 256, 504) == 0)
-        printf("[ae] SET_WB OK\n");
+    /* Day WB policy is already applied and verified by isp_pipeline_init().
+     * Do not overwrite the calibrated automatic selector here. */
 
     /* Frame timing — the full 24-byte FRAME_RATE struct from the conf's AE
      * block was already sent by isp_pipeline_init() (stock isp_set_attr,
@@ -229,7 +227,7 @@ int ae_init_isp_params(void)
     /* 3D NR reference frame dimensions */
     uint32_t nr_ref[2] = {1920, 1080};
     if (isp_tunnel(ISP_INNER_3D_NR_REF, nr_ref) == 0)
-        printf("[ae] 3D_NR_REF OK\n");
+        printf("[ae] 3D_NR_REF dimensions accepted (not proof of DMA allocation)\n");
 
     return 0;
 }

@@ -2,7 +2,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <inttypes.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "ak_rtsp.h"
 #include "ak_ioctls.h"
@@ -130,6 +135,92 @@ static const int g_isp_single_cmd[24] = {
  * is left immediately after the 24th module (i.e. at the sensor-register
  * section's own [u16 0x1c][u16 len] header) so a caller can keep parsing
  * from there (e.g. to locate a subsequent subfile). */
+
+/* Serialize quality diagnostics / WB writes with profile reloads, not the
+ * per-frame AE polling path. Keep the existing ISP file descriptor throughout:
+ * a second open/close of isp-param-0 can affect the driver/DMA lifecycle. */
+static pthread_mutex_t g_quality_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_quality_ready;
+static int g_quality_profile = -1;
+static int g_day_awb_auto = 1;
+static int isp_apply_day_wb_unlocked(int auto_mode);
+
+/* Selected once before any device or thread starts. */
+void isp_set_day_awb_policy(int auto_mode)
+{
+    g_day_awb_auto = auto_mode != 0;
+}
+#define WB_BYTES 2016U
+#define AWB_TABLE_OFFSET 24U
+#define QUALITY_MAX_BYTES 9376U
+static void *g_nr3_map = MAP_FAILED;
+static size_t g_nr3_map_len;
+static size_t g_nr3_page_len;
+static int g_nr3_verified;
+
+struct quality_block {
+    const char *name;
+    uint32_t set_cmd, get_cmd;
+    size_t size;
+    uint32_t expected;
+    int sent;
+};
+static struct quality_block g_quality_blocks[] = {
+    {"WB",        ISP_INNER_WB,        ISP_INNER_GET_WB,          WB_BYTES, 0, 0},
+    {"AWB_EX",    ISP_INNER_AWB_EX,    ISP_INNER_GET_AWB_EX,      5124, 0, 0},
+    {"AWB_CALIB", ISP_INNER_AWB_CALIB, ISP_INNER_GET_AWB_CALIB,      64, 0, 0},
+    {"NR1",       ISP_INNER_NR1,       ISP_INNER_GET_NR1,         3064, 0, 0},
+    {"NR2",       ISP_INNER_NR2,       ISP_INNER_GET_NR2,          992, 0, 0},
+    {"UVNR",      ISP_INNER_UVNR,      ISP_INNER_GET_UVNR,         720, 0, 0},
+    {"3DNR",      ISP_INNER_3D_NR,     ISP_INNER_GET_3D_NR,       7180, 0, 0},
+};
+#define QUALITY_BLOCKS (sizeof(g_quality_blocks)/sizeof(g_quality_blocks[0]))
+
+static uint32_t quality_hash(const uint8_t *p, size_t n)
+{
+    uint32_t h = UINT32_C(2166136261);
+    while (n--) { h ^= *p++; h *= UINT32_C(16777619); }
+    return h;
+}
+
+static size_t quality_nonzero(const uint8_t *p, size_t n)
+{
+    size_t count = 0;
+    while (n--) if (*p++) ++count;
+    return count;
+}
+
+static uint32_t quality_u32(const uint8_t *p)
+{
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static uint16_t quality_u16(const uint8_t *p)
+{
+    uint16_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static void quality_put32(uint8_t *p, uint32_t v)
+{
+    memcpy(p, &v, sizeof(v));
+}
+
+static void quality_put16(uint8_t *p, uint16_t v)
+{
+    memcpy(p, &v, sizeof(v));
+}
+
+static struct quality_block *quality_find(uint32_t cmd)
+{
+    for (size_t i = 0; i < QUALITY_BLOCKS; ++i)
+        if (g_quality_blocks[i].set_cmd == cmd) return &g_quality_blocks[i];
+    return NULL;
+}
+
 /* Last FRAME_RATE struct sent from the conf (see isp.h). */
 static uint32_t g_conf_frame_rate[6];
 
@@ -139,6 +230,8 @@ static int isp_send_modules(FILE *f, const char *log_prefix)
 {
     int ret = 0;
     int mod;
+    for (size_t i = 0; i < QUALITY_BLOCKS; ++i)
+        g_quality_blocks[i].sent = 0;
     for (mod = 0; mod < ISP_MODULE_COUNT; mod++) {
         uint16_t hdr[2];
         if (fread(hdr, sizeof(uint16_t), 2, f) != 2) {
@@ -165,10 +258,24 @@ static int isp_send_modules(FILE *f, const char *log_prefix)
         w.flag = 1;
 
 #define ISP_SEND(cmd, off) do { \
-    w.inner_cmd = (cmd); w.payload = block + (off); \
-    if (ioctl(g_isp_fd, ISP_IOCTL_CMD, &w) < 0) \
+    if (ret != 0) break; \
+    struct quality_block *qb = quality_find((cmd)); \
+    size_t payload_off = (off); \
+    if (qb && (payload_off > block_size || qb->size > block_size - payload_off)) { \
+        fprintf(stderr, "%s: mod 0x%02x truncated %s payload\n", log_prefix, mod, qb->name); \
+        qb->sent = -1; \
+        ret = -1; \
+        break; \
+    } \
+    w.inner_cmd = (cmd); w.payload = block + payload_off; \
+    int send_ret = ioctl(g_isp_fd, ISP_IOCTL_CMD, &w); \
+    if (send_ret < 0) \
         fprintf(stderr, "%s: mod 0x%02x cmd 0x%08x: %s\n", \
                 log_prefix, mod, (cmd), strerror(errno)); \
+    if (qb) { \
+        qb->expected = quality_hash(block + payload_off, qb->size); \
+        qb->sent = send_ret == 0 ? 1 : -1; \
+    } \
 } while (0)
 
         switch (mod) {
@@ -177,6 +284,42 @@ static int isp_send_modules(FILE *f, const char *log_prefix)
             ISP_SEND(ISP_INNER_NR2,  0xbfc);
             ISP_SEND(ISP_INNER_UVNR, 0xfdc);
             break;
+        case 0x04: { /* 3DNR: on-disk calibration and driver ABI differ. */
+            /* Stock isp_set_attr (6.2802.78.158, 0x12de7c) clears an
+             * entire 0x1c0c-byte driver struct, then copies 4+416+6656
+             * bytes from the configuration (offsets +4, +8, +424).
+             * These are contiguous; the final 104 bytes remain zero.
+             * The old direct pass read 104 bytes beyond the block, and
+             * the first test's guard incorrectly aborted on the valid
+             * 0x1ba8-byte on-disk block. Reproduce the conversion before
+             * hashing or issuing the ioctl. Never read past the block. */
+            enum { NR3_CONF_BYTES = 7076, NR3_DRIVER_BYTES = 7180 };
+            if (block_size == 4 + NR3_CONF_BYTES) {
+                uint8_t payload[NR3_DRIVER_BYTES] = {0};
+                memcpy(payload, block + 4, NR3_CONF_BYTES);
+                struct quality_block *qb = quality_find(ISP_INNER_3D_NR);
+                w.inner_cmd = ISP_INNER_3D_NR;
+                w.payload = payload;
+                qb->expected = quality_hash(payload, sizeof(payload));
+                int send_ret = ioctl(g_isp_fd, ISP_IOCTL_CMD, &w);
+                qb->sent = send_ret == 0 ? 1 : -1;
+                if (send_ret < 0)
+                    fprintf(stderr, "%s: 3DNR converted SET: %s\n",
+                            log_prefix, strerror(errno));
+                else
+                    printf("[ak_rtsp] %s: 3DNR calibration converted %u -> %u bytes\n",
+                           log_prefix, (unsigned)NR3_CONF_BYTES,
+                           (unsigned)NR3_DRIVER_BYTES);
+            } else if (block_size == 4 + NR3_DRIVER_BYTES) {
+                ISP_SEND(ISP_INNER_3D_NR, 4);
+            } else {
+                fprintf(stderr, "%s: unsupported 3DNR calibration size %u\n",
+                        log_prefix, block_size);
+                quality_find(ISP_INNER_3D_NR)->sent = -1;
+                ret = -1;
+            }
+            break;
+        }
         case 0x0b: /* Sharp: SHARP@+4, SHARP_EX@+0xb5fc */
             ISP_SEND(ISP_INNER_SHARP,    4);
             ISP_SEND(ISP_INNER_SHARP_EX, 0xb5fc);
@@ -206,11 +349,12 @@ static int isp_send_modules(FILE *f, const char *log_prefix)
 
 #undef ISP_SEND
         free(block);
+        if (ret != 0) break;
     }
     return (ret == 0) ? mod : -1;
 }
 
-int isp_pipeline_init(void)
+static int isp_pipeline_init_unlocked(void)
 {
     FILE *f = fopen(SENSOR_ISP_CONF, "rb");
     if (!f) { perror("isp_pipeline: fopen"); return -1; }
@@ -274,7 +418,7 @@ static int isp_skip_subfile_data(FILE *f)
  * the day and night subfiles share the same sensor_id and there's no
  * evidence anyka_ipc reprograms sensor registers on a day/night switch,
  * only the ISP-side calibration. */
-int isp_pipeline_init_night(void)
+static int isp_pipeline_init_night_unlocked(void)
 {
     FILE *f = fopen(SENSOR_ISP_CONF, "rb");
     if (!f) { perror("isp_pipeline_night: fopen"); return -1; }
@@ -311,6 +455,30 @@ int isp_pipeline_init_night(void)
     return 0;
 }
 
+int isp_pipeline_init(void)
+{
+    pthread_mutex_lock(&g_quality_lock);
+    int ret = isp_pipeline_init_unlocked();
+    g_quality_profile = ret == 0 ? 0 : -1;
+    if (ret == 0) {
+        if (isp_apply_day_wb_unlocked(g_day_awb_auto) != 0)
+            fprintf(stderr, "[isp] day WB policy not verified: %s\n", strerror(errno));
+        else
+            printf("[isp] day WB policy verified (%s)\n", g_day_awb_auto ? "auto" : "manual");
+    }
+    pthread_mutex_unlock(&g_quality_lock);
+    return ret;
+}
+
+int isp_pipeline_init_night(void)
+{
+    pthread_mutex_lock(&g_quality_lock);
+    int ret = isp_pipeline_init_night_unlocked();
+    g_quality_profile = ret == 0 ? 1 : -1;
+    pthread_mutex_unlock(&g_quality_lock);
+    return ret;
+}
+
 /* Re-apply AWB_EX (ISP_INNER_AWB_EX, 0x40044973) from sensor_isp.conf.
  *
  * AWB_EX payload is 5124 bytes (0x1404) at offset +0x7e4 within module 0x13's
@@ -342,6 +510,7 @@ int isp_reapply_awb_ex(void)
         }
 
         /* Found module 0x13 (AWB). Load full block. */
+        if (block_size < 0x7e4 + 0x1404) break;
         uint8_t *block = malloc(block_size);
         if (!block) { perror("isp_reapply_awb_ex: malloc"); break; }
         memcpy(block, hdr, 4);
@@ -388,22 +557,286 @@ int isp_tunnel(uint32_t inner_cmd, void *payload)
     return ioctl(g_isp_fd, ISP_IOCTL_CMD, &w);
 }
 
+/* Confirm the three DMA regions are present, contiguous and have the
+ * exact sizes the inspected driver derives from the page-rounded VMA.
+ * No dereference of the driver physical addresses or the mmap'ed pages. */
+static int isp_3dnr_validate_ref(const uint32_t ref[6], size_t page_len)
+{
+    if (page_len == 0 || page_len > UINT32_MAX / 2U) return 0;
+    uint64_t hi = (((uint64_t)page_len * 2U) * UINT64_C(0xaaaaaaab)) >> 32;
+    uint32_t first = (uint32_t)((hi >> 3) << 2);
+    uint32_t aux = (uint32_t)((hi >> 5) << 2);
+    if (!first || !aux || (uint64_t)first + 2U * (uint64_t)aux > page_len ||
+        !ref[0] || !ref[2] || !ref[4] ||
+        ref[1] != first || ref[3] != aux || ref[5] != aux)
+        return 0;
+    return (uint64_t)ref[0] + first == ref[2] &&
+           (uint64_t)ref[2] + aux == ref[4] &&
+           (uint64_t)ref[4] + aux <= (uint64_t)UINT32_MAX + 1U;
+}
+
+/* Startup only: same existing ISP fd, same offset and mmap arguments as
+ * AK_ISP_mmap. Stock isp_3D_NR_create's default allocation (when the
+ * optional size override is zero) is w*h*3/2*5/4+64. The inspected
+ * driver allocates ION memory and sets the three reference registers
+ * during mmap itself. Do not initialize/inspect the mapped pages, nor
+ * allocate while a stream is active: failure is not safe to ignore.
+ * Restrict this experiment to the known GC20C3 1920x1080 pipeline. */
+int isp_3dnr_prepare_experimental(void)
+{
+    uint32_t ref[6] = {0};
+    uint32_t dims[2] = {ENC_WIDTH, ENC_HEIGHT};
+    if (g_isp_fd < 0 || g_quality_ready || g_quality_profile != 0 ||
+        g_nr3_map != MAP_FAILED || dims[0] != 1920 || dims[1] != 1080 ||
+        quality_find(ISP_INNER_3D_NR)->sent != 1) {
+        errno = EINVAL;
+        return -1;
+    }
+    long page = sysconf(_SC_PAGESIZE);
+    if (page != 4096) { errno = EINVAL; return -1; }
+    size_t len = (size_t)dims[0] * dims[1] * 3 / 2 * 5 / 4 + 64;
+    size_t page_len = (len + (size_t)page - 1) & ~((size_t)page - 1);
+
+    if (isp_tunnel(ISP_INNER_GET_3D_NR_REF, ref) != 0) return -1;
+    for (size_t i = 0; i < 6; ++i) {
+        if (ref[i] != 0) {
+            fprintf(stderr, "[isp-3dnr] refusing to replace existing references\n");
+            errno = EBUSY;
+            return -1;
+        }
+    }
+    if (isp_tunnel(ISP_INNER_3D_NR_REF, dims) != 0) return -1;
+
+    printf("[isp-3dnr] requesting %zu bytes (%zu page-rounded) via ISP mmap\n",
+           len, page_len);
+    g_nr3_map = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, g_isp_fd, 0);
+    if (g_nr3_map == MAP_FAILED) return -1;
+
+    /* Some driver failure paths return from mmap as if successful. Require
+     * independent GET confirmation before STREAMON. Leave the mapping
+     * in place until the shutdown path closes the VI and ISP devices. */
+    g_nr3_map_len = len;
+    g_nr3_page_len = page_len;
+    memset(ref, 0, sizeof(ref));
+    if (isp_tunnel(ISP_INNER_GET_3D_NR_REF, ref) != 0 ||
+        !isp_3dnr_validate_ref(ref, page_len)) {
+        fprintf(stderr, "[isp-3dnr] invalid reference readback; aborting startup\n");
+        errno = EIO;
+        return -1;
+    }
+
+    g_nr3_verified = 1;
+    printf("[isp-3dnr] references verified: %" PRIu32 "/%" PRIu32 "/%" PRIu32 " bytes\n",
+           ref[1], ref[3], ref[5]);
+    return 0;
+}
+
+/* Called after capture is stopped and VI fds closed, before closing the
+ * existing ISP fd. isp_param_file_release owns ION buffer destruction. */
+void isp_3dnr_release(void)
+{
+    if (g_nr3_map != MAP_FAILED) {
+        if (munmap(g_nr3_map, g_nr3_map_len) != 0)
+            perror("[isp-3dnr] munmap");
+        g_nr3_map = MAP_FAILED;
+        g_nr3_map_len = 0;
+        g_nr3_page_len = 0;
+        g_nr3_verified = 0;
+    }
+}
+
+/* Keep all stock AWB tables, private words and black-level offsets.
+ * The former zero-filled SET_WB erased 1992 bytes of calibration (including
+ * AWB thresholds); even manual WB must be a read-modify-write. */
 int isp_set_wb_manual(uint16_t r_gain, uint16_t g_gain, uint16_t b_gain)
 {
-    /* Struct layout confirmed by Ghidra (ak_vpss_set_mwb_attr, 0x7e0 bytes):
-     *   bytes  8-11: wb_type=1 (MANUAL)
-     *   bytes 12-13: R_gain u16 (256=1x)
-     *   bytes 14-15: G_gain u16 (256=1x)
-     *   bytes 16-17: B_gain u16 (256=1x) */
-    static uint8_t wb[0x7e0];
+    uint8_t wb[WB_BYTES];
+    int ret;
+    pthread_mutex_lock(&g_quality_lock);
     memset(wb, 0, sizeof(wb));
-    *(uint32_t *)(wb +  0) = 1;
-    *(uint32_t *)(wb +  4) = 2;
-    *(uint32_t *)(wb +  8) = 1;    /* wb_type = MANUAL */
-    *(uint16_t *)(wb + 12) = r_gain;
-    *(uint16_t *)(wb + 14) = g_gain;
-    *(uint16_t *)(wb + 16) = b_gain;
-    return isp_tunnel(ISP_INNER_SET_WB, wb);
+    ret = isp_tunnel(ISP_INNER_GET_WB, wb);
+    if (ret == 0) {
+        if (quality_u32(wb) != 1 || quality_u32(wb + 4) != 2) {
+            errno = EINVAL;
+            ret = -1;
+        } else {
+            quality_put32(wb + 8, 0);
+            quality_put16(wb + 12, r_gain);
+            quality_put16(wb + 14, g_gain);
+            quality_put16(wb + 16, b_gain);
+            ret = isp_tunnel(ISP_INNER_SET_WB, wb);
+        }
+    }
+    pthread_mutex_unlock(&g_quality_lock);
+    return ret;
+}
+
+void isp_quality_set_ready(int ready)
+{
+    pthread_mutex_lock(&g_quality_lock);
+    g_quality_ready = ready;
+    pthread_mutex_unlock(&g_quality_lock);
+}
+
+/* Stock driver ak_isp_fast_awb_work branches on WB+8: type 0
+ * applies the manual triplet directly, type 1 reaches _calc_awb_gain.
+ * Older source comments had these values reversed. Keep the complete
+ * profile and only change this selector. Caller holds the quality lock. */
+static int isp_apply_day_wb_unlocked(int auto_mode)
+{
+    uint8_t wb[WB_BYTES], previous[WB_BYTES], check[WB_BYTES];
+    int ret = -1, saved_errno = EAGAIN;
+    if (auto_mode != 0 && auto_mode != 1) { errno = EINVAL; return -1; }
+
+    if (g_quality_profile != 0) goto done;
+    if (g_quality_blocks[0].sent != 1 || g_quality_blocks[1].sent != 1 ||
+        g_quality_blocks[2].sent != 1) goto done;
+    memset(wb, 0, sizeof(wb));
+    errno = 0;
+    if (isp_tunnel(ISP_INNER_GET_WB, wb) != 0) {
+        saved_errno = errno ? errno : EIO; goto done;
+    }
+    if (quality_u32(wb) != 1 || quality_u32(wb + 4) != 2 ||
+        quality_u32(wb + 8) > 1 ||
+        !quality_nonzero(wb + AWB_TABLE_OFFSET, sizeof(wb) - AWB_TABLE_OFFSET)) {
+        saved_errno = EINVAL; goto done;
+    }
+    memcpy(previous, wb, sizeof(wb));
+    quality_put32(wb + 8, auto_mode ? 1 : 0);
+    if (!auto_mode) {
+        quality_put16(wb + 12, 460);
+        quality_put16(wb + 14, 256);
+        quality_put16(wb + 16, 504);
+    }
+    if (!memcmp(previous, wb, sizeof(wb))) return 0;
+    errno = 0;
+    if (isp_tunnel(ISP_INNER_SET_WB, wb) != 0) {
+        saved_errno = errno ? errno : EIO; goto done;
+    }
+    memset(check, 0, sizeof(check));
+    if (isp_tunnel(ISP_INNER_GET_WB, check) != 0 ||
+        quality_u32(check) != 1 || quality_u32(check + 4) != 2 ||
+        quality_u32(check + 8) != (uint32_t)(auto_mode ? 1 : 0) ||
+        memcmp(check + AWB_TABLE_OFFSET, wb + AWB_TABLE_OFFSET,
+               sizeof(wb) - AWB_TABLE_OFFSET) != 0 ||
+        (!auto_mode && (quality_u16(check + 12) != 460 ||
+                        quality_u16(check + 14) != 256 ||
+                        quality_u16(check + 16) != 504))) {
+        /* Best effort restore after an ambiguous result. */
+        if (isp_tunnel(ISP_INNER_SET_WB, previous) != 0)
+            fprintf(stderr, "[isp] AWB rollback failed; reload day profile or restart\n");
+        saved_errno = EIO; goto done;
+    }
+    ret = 0;
+done:
+    if (ret != 0) errno = saved_errno;
+    return ret;
+}
+
+/* Existing live A/B override remains day-only and temporary. */
+int isp_set_awb_experimental(int auto_mode)
+{
+    int ret;
+    pthread_mutex_lock(&g_quality_lock);
+    if (!g_quality_ready) { errno = EAGAIN; ret = -1; }
+    else ret = isp_apply_day_wb_unlocked(auto_mode);
+    pthread_mutex_unlock(&g_quality_lock);
+    return ret;
+}
+
+/* Diagnostic output bounded in caller memory. No file writes, no ISP SET,
+ * no extra fd, no mmap, no continuous new polling loop. */
+static void quality_append(char *out, size_t cap, size_t *used, const char *fmt, ...)
+{
+    if (*used >= cap) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(out + *used, cap - *used, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= cap - *used) *used = cap;
+    else *used += (size_t)n;
+}
+
+int isp_quality_report(char *out, size_t cap)
+{
+    if (!out || cap == 0) { errno = EINVAL; return -1; }
+    size_t used = 0;
+    out[0] = 0;
+    pthread_mutex_lock(&g_quality_lock);
+    if (!g_quality_ready || g_isp_fd < 0) {
+        pthread_mutex_unlock(&g_quality_lock);
+        errno = EAGAIN; return -1;
+    }
+    uint8_t *buf = malloc(QUALITY_MAX_BYTES);
+    if (!buf) { pthread_mutex_unlock(&g_quality_lock); return -1; }
+
+    quality_append(out, cap, &used, "ISP profile=%s\n",
+                   g_quality_profile == 0 ? "day" : g_quality_profile == 1 ? "night" : "unknown");
+    quality_append(out, cap, &used, "ISP 3DNR_DMA mapped=%d verified=%d bytes=%zu\n",
+                   g_nr3_map != MAP_FAILED, g_nr3_verified, g_nr3_page_len);
+    for (size_t i = 0; i < QUALITY_BLOCKS; ++i) {
+        const struct quality_block *b = &g_quality_blocks[i];
+        memset(buf, 0, b->size);
+        errno = 0;
+        int ret = isp_tunnel(b->get_cmd, buf);
+        if (ret != 0) {
+            quality_append(out, cap, &used, "ISP %s GET error ret=%d errno=%d\n",
+                           b->name, ret, errno);
+            continue;
+        }
+        uint32_t hash = quality_hash(buf, b->size);
+        quality_append(out, cap, &used,
+                       "ISP %s size=%zu nonzero=%zu hash=%08" PRIx32 " conf=%08" PRIx32 " sent=%d match=%s\n",
+                       b->name, b->size, quality_nonzero(buf, b->size), hash,
+                       b->expected, b->sent, b->sent != 1 ? "unknown" :
+                       hash == b->expected ? "yes" : "no");
+        if (b->get_cmd == ISP_INNER_GET_WB)
+            quality_append(out, cap, &used,
+                           "ISP WB mode=%" PRIu32 " (%s) header=%" PRIu32 "/%" PRIu32
+                           " manual_rgb=%u/%u/%u table_nonzero=%zu\n",
+                           quality_u32(buf+8), quality_u32(buf+8) == 1 ? "auto" :
+                           quality_u32(buf+8) == 0 ? "manual" : "unknown",
+                           quality_u32(buf), quality_u32(buf+4),
+                           quality_u16(buf+12), quality_u16(buf+14), quality_u16(buf+16),
+                           quality_nonzero(buf+AWB_TABLE_OFFSET, b->size-AWB_TABLE_OFFSET));
+    }
+    static const struct { const char *name; uint32_t cmd; size_t size; } stats[] = {
+        {"AWB_RUN",  ISP_INNER_GET_AWB_RUN_INFO, 64},
+        {"AWB_STAT", ISP_INNER_GET_AWB_STAT, 9376},
+        {"3DNR_STAT", ISP_INNER_GET_3D_NR_STAT, 1544},
+        {"3DNR_REF", ISP_INNER_GET_3D_NR_REF, 24},
+        {"3DNR_SIZE", ISP_INNER_GET_3D_NR_SIZE, 12},
+    };
+    for (size_t i = 0; i < sizeof(stats)/sizeof(stats[0]); ++i) {
+        memset(buf, 0, stats[i].size);
+        errno = 0;
+        int ret = isp_tunnel(stats[i].cmd, buf);
+        if (ret != 0) {
+            quality_append(out, cap, &used, "ISP %s GET error ret=%d errno=%d\n",
+                           stats[i].name, ret, errno);
+            continue;
+        }
+        if (stats[i].cmd == ISP_INNER_GET_3D_NR_REF) {
+            /* The 24-byte getter returns three address/length pairs.
+             * Report only presence and lengths, never physical addresses. */
+            quality_append(out, cap, &used, "ISP 3DNR_REF mapped=%d/%d/%d lengths=%" PRIu32 "/%" PRIu32 "/%" PRIu32 "\n",
+                           quality_u32(buf)!=0, quality_u32(buf+8)!=0, quality_u32(buf+16)!=0,
+                           quality_u32(buf+4), quality_u32(buf+12), quality_u32(buf+20));
+        } else {
+            quality_append(out, cap, &used,
+                           "ISP %s nonzero=%zu hash=%08" PRIx32 " raw=",
+                           stats[i].name, quality_nonzero(buf, stats[i].size),
+                           quality_hash(buf, stats[i].size));
+            size_t n = stats[i].size < 64 ? stats[i].size : 64;
+            for (size_t j = 0; j < n; ++j)
+                quality_append(out, cap, &used, "%02x", buf[j]);
+            quality_append(out, cap, &used, "\n");
+        }
+    }
+    free(buf);
+    pthread_mutex_unlock(&g_quality_lock);
+    if (used >= cap) { errno = ENOSPC; return -1; }
+    return 0;
 }
 
 /* Saturation/contrast live tuning — GET-modify-SET on the small "effect"
