@@ -15,6 +15,7 @@ TARGET_HOOK = isp_hook.so
 TARGET_TOOL = flash_tool
 TARGET_DIV0 = patch_div0
 TARGET_OTA = ota_worker
+TARGET_BOOTSTRAP = stock_bootstrap
 .DEFAULT_GOAL := all
 
 # -----------------------------------------------------------------------
@@ -83,7 +84,7 @@ REQUIRED_DEPS = ../smolrtsp/include/smolrtsp.h \
                 vendor/monocypher/src/optional/monocypher-ed25519.h
 MISSING_DEPS = $(foreach f,$(REQUIRED_DEPS),$(if $(wildcard $(f)),,$(f)))
 
-all: $(TARGET) $(TARGET_DBG) $(TARGET_HOOK) $(TARGET_TOOL) $(TARGET_DIV0) $(TARGET_OTA)
+all: $(TARGET) $(TARGET_DBG) $(TARGET_HOOK) $(TARGET_TOOL) $(TARGET_DIV0) $(TARGET_OTA) $(TARGET_BOOTSTRAP)
 
 check-deps:
 	$(if $(strip $(MISSING_DEPS)),$(error Missing dependencies: $(MISSING_DEPS). See README building from source),@echo Build dependencies OK)
@@ -145,6 +146,13 @@ $(TARGET): $(OBJS)
 $(TARGET_OTA): $(OTA_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
+# Standalone installer for cameras running stock firmware.
+stock_bootstrap.o: ota_worker.c ota_verify.h ota_public_key.h ota_install.h release_version.h | check-deps
+	$(CC) $(CFLAGS) -DLSC_OTA_STOCK_BOOTSTRAP -c -o $@ $<
+
+$(TARGET_BOOTSTRAP): stock_bootstrap.o $(filter-out ota_worker.o,$(OTA_OBJS))
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
 %.o: %.S
 	$(CC) $(CFLAGS) -c -o $@ $<
 
@@ -158,7 +166,7 @@ version.o: version.c FORCE
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 clean:
-	-pwsh -NoProfile -NonInteractive -Command "$$ErrorActionPreference='SilentlyContinue'; Get-ChildItem -Path '.' -Filter '*.o' | Remove-Item -Force; Get-ChildItem -Path '../smolrtsp','vendor/monocypher' -Recurse -Filter '*.o' | Remove-Item -Force; Remove-Item -Force '$(TARGET)','$(TARGET_DBG)','$(TARGET_HOOK)','$(TARGET_TOOL)','$(TARGET_DIV0)','$(TARGET_OTA)','version_info.h'; exit 0"
+	-pwsh -NoProfile -NonInteractive -Command "$$ErrorActionPreference='SilentlyContinue'; Get-ChildItem -Path '.' -Filter '*.o' | Remove-Item -Force; Get-ChildItem -Path '../smolrtsp','vendor/monocypher' -Recurse -Filter '*.o' | Remove-Item -Force; Remove-Item -Force '$(TARGET)','$(TARGET_DBG)','$(TARGET_HOOK)','$(TARGET_TOOL)','$(TARGET_DIV0)','$(TARGET_OTA)','$(TARGET_BOOTSTRAP)','version_info.h'; exit 0"
 
 # -----------------------------------------------------------------------
 # firmware — builds the flashable, timestamped APP squashfs image
@@ -182,7 +190,7 @@ OTA_SIGN_KEY ?=
 # firmware: timestamped, unsigned image + SHA-256
 # release: versioned image + SHA-256 + signed OTA manifest
 # No camera or GitHub operations are performed.
-firmware release: $(TARGET) $(TARGET_OTA) $(TARGET_TOOL)
+firmware release: $(TARGET) $(TARGET_OTA) $(TARGET_TOOL) $(TARGET_BOOTSTRAP)
 	wsl.exe --cd "$(CURDIR)" -- env "APP_EXTRACTED=$(APP_EXTRACTED)" "FW_DIR=$(FW_DIR)" "BOOT_MP3=$(BOOT_MP3)" "WIFI_MP3=$(WIFI_MP3)" "OTA_SIGN_KEY=$(OTA_SIGN_KEY)" "PACKAGE_MODE=$@" bash build_firmware.sh
 
 # Upload binary + launch script to camera over FTP.

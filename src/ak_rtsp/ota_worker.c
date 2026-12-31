@@ -199,6 +199,7 @@ static pid_t proc_parent(pid_t pid)
     fclose(f);
     return parent > 1 && parent <= INT_MAX ? (pid_t)parent : -1;
 }
+#ifndef LSC_OTA_STOCK_BOOTSTRAP
 static int wrapper_ok(pid_t pid)
 {
     char path[64], cmd[512];
@@ -212,17 +213,32 @@ static int wrapper_ok(pid_t pid)
     cmd[n] = 0;
     return strstr(cmd, "/usr/sbin/ak_rtsp_wrapper.sh") != NULL;
 }
+#endif
 static int supervisor_chain(pid_t daemon, pid_t *wrapper, pid_t *supervisor)
 {
     char exe[256], path[64];
     struct stat expected, actual;
     snprintf(path, sizeof(path), "/proc/%ld/exe", (long)daemon);
+#ifdef LSC_OTA_STOCK_BOOTSTRAP
+    /* Standalone first-install executable, temporarily bind-mounted over
+     * stock anyka_ipc. Only its actual child can use the install path. */
+    struct stat ram;
+    if (daemon != getppid() ||
+        stat(STAGE "/stock_bootstrap", &ram) ||
+        stat("/usr/bin/anyka_ipc", &expected) || stat(path, &actual) ||
+        expected.st_dev != ram.st_dev || expected.st_ino != ram.st_ino ||
+        expected.st_dev != actual.st_dev || expected.st_ino != actual.st_ino)
+        return -1;
+    *wrapper = daemon;
+    *supervisor = proc_parent(daemon);
+#else
     if (stat("/usr/bin/ak_rtsp", &expected) || stat(path, &actual) ||
         expected.st_dev != actual.st_dev || expected.st_ino != actual.st_ino)
         return -1;
     *wrapper = proc_parent(daemon);
     if (*wrapper <= 1 || !wrapper_ok(*wrapper)) return -1;
     *supervisor = proc_parent(*wrapper);
+#endif
     if (*supervisor <= 1 || proc_exe(*supervisor, exe, sizeof(exe)) ||
         strcmp(exe, "/usr/bin/watchdog")) return -1;
     return 0;
@@ -289,12 +305,19 @@ static int quiesce(pid_t daemon, pid_t wrapper, pid_t supervisor)
         supervisor_chain(daemon, &w, &s) != 0 || w != wrapper || s != supervisor)
         return -1;
     /* Stop respawning before requesting encoder/audio shutdown. */
+#ifdef LSC_OTA_STOCK_BOOTSTRAP
+    /* The original IPC process is already gone, replaced by our RAM launcher.
+     * Keep its inherited fd alive; the independent feeder is running. */
+    if (wrapper != daemon || kill(supervisor, SIGKILL) != 0 ||
+        kill(daemon, SIGSTOP) != 0 || wait_stopped(daemon) != 0) return -1;
+#else
     if (kill(supervisor, SIGKILL) != 0 || kill(wrapper, SIGSTOP) != 0 ||
         wait_stopped(wrapper) != 0 || kill(daemon, SIGTERM) != 0) return -1;
     for (int i = 0; i < 50 && !stopped_or_exited(daemon); ++i) usleep(100000);
     if (!stopped_or_exited(daemon) && kill(daemon, SIGKILL) != 0 && errno != ESRCH)
         return -1;
     if (wait_stopped(daemon)) return -1;
+#endif
     for (int pass = 0; pass < 2; ++pass) {
         DIR *d = opendir("/proc");
         if (!d) return -1;
@@ -468,10 +491,12 @@ static int run_ota(int argc, char **argv)
 }
 
 
-int main(int argc, char **argv)
+static int worker_entry(int argc, char **argv)
 {
+#ifndef LSC_OTA_STOCK_BOOTSTRAP
     setvbuf(stdout, NULL, _IOLBF, 0);
     setvbuf(stderr, NULL, _IOLBF, 0);
+#endif
     int rc = run_ota(argc, argv);
     if (stage_dir >= 0) {
         if (rc) (void)write_result(destructive ? "flash_failed" :
@@ -491,4 +516,185 @@ int main(int argc, char **argv)
         }
     }
     return rc;
+}
+
+#ifdef LSC_OTA_STOCK_BOOTSTRAP
+/* First-install only. Not compiled into the shipping OTA worker. */
+#define STOCK_LOG "stock-bootstrap.log"
+#define STOCK_INSTALL "stock.install"
+#define STOCK_CANCEL "stock.cancel"
+#define STOCK_WAIT_SECONDS 300
+
+static int stock_command(int dir, const char *name, const char *expected)
+{
+    struct stat st;
+    int fd = private_file(dir, name, &st);
+    if (fd < 0) return 0;
+    char data[32];
+    size_t n = strlen(expected);
+    int ok = n < sizeof(data) && st.st_size == (off_t)n &&
+             read_exact(fd, (uint8_t *)data, n) == 0 &&
+             memcmp(data, expected, n) == 0;
+    close(fd);
+    if (!ok) return 0;
+    return unlinkat(dir, name, 0) == 0;
+}
+
+static int stock_run_child(int dir, int dry)
+{
+    int reservation = openat(dir, OTA_INSTALL_LOCK, O_CREAT | O_EXCL |
+                             O_NOFOLLOW | O_WRONLY | O_CLOEXEC, 0600);
+    if (reservation < 0) return fail("stock installer already reserved");
+    close(reservation);
+    char parent[24];
+    snprintf(parent, sizeof(parent), "%ld", (long)getpid());
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid < 0) {
+        unlinkat(dir, OTA_INSTALL_LOCK, 0);
+        return fail("cannot fork stock installer");
+    }
+    if (pid == 0) {
+        if (setsid() < 0) {
+            unlinkat(dir, OTA_INSTALL_LOCK, 0);
+            _exit(1);
+        }
+        close(dir);
+        char *argv[] = { "stock_bootstrap", dry ? "--dry-run" : "--install",
+                         parent, NULL };
+        _exit(worker_entry(3, argv));
+    }
+    /* The parent keeps the inherited device fed while the worker runs.
+     * On installation the worker starts its own feeder and stops us. */
+    unsigned ticks = 0;
+    for (;;) {
+        int status;
+        pid_t finished = waitpid(pid, &status, WNOHANG);
+        if (finished == pid) {
+            if (dry) unlinkat(dir, OTA_INSTALL_LOCK, 0);
+            return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+        }
+        if (finished < 0 && errno != EINTR) return fail("stock worker wait failed");
+        if (dry && ++ticks >= 240) {
+            (void)kill(pid, SIGKILL);
+            (void)waitpid(pid, NULL, 0);
+            unlinkat(dir, OTA_INSTALL_LOCK, 0);
+            return fail("stock dry run timed out");
+        }
+        if (watchdog_ping() != 0) perror("stock parent KEEPALIVE");
+        usleep(250000);
+    }
+}
+
+/* Restore the original stock process only while its original supervisor
+ * remains our parent. Never resume APP users after destructive handover. */
+static int stock_restore(pid_t supervisor, const struct stat *self)
+{
+    char exe[256];
+    struct stat bound;
+    if (getppid() != supervisor ||
+        proc_exe(supervisor, exe, sizeof(exe)) ||
+        strcmp(exe, "/usr/bin/watchdog") ||
+        stat("/usr/bin/anyka_ipc", &bound))
+        return -1;
+    if (bound.st_dev == self->st_dev && bound.st_ino == self->st_ino) {
+        if (umount2("/usr/bin/anyka_ipc", MNT_DETACH) != 0 ||
+            stat("/usr/bin/anyka_ipc", &bound) != 0 ||
+            (bound.st_dev == self->st_dev && bound.st_ino == self->st_ino))
+            return -1;
+    }
+    printf("STOCK CANCEL: restoring original supervisor\n");
+    return kill(supervisor, SIGCONT);
+}
+
+static int stock_launcher(void)
+{
+    struct stat bound, self, ram, st;
+    char exe[256];
+    pid_t supervisor = getppid();
+    if (geteuid() != 0 || supervisor <= 1 ||
+        proc_exe(supervisor, exe, sizeof(exe)) ||
+        strcmp(exe, "/usr/bin/watchdog") ||
+        stat("/usr/bin/anyka_ipc", &bound) || stat("/proc/self/exe", &self) ||
+        stat(STAGE "/stock_bootstrap", &ram) ||
+        bound.st_dev != self.st_dev || bound.st_ino != self.st_ino ||
+        bound.st_dev != ram.st_dev || bound.st_ino != ram.st_ino ||
+        !ota_watchdog_fd_ok(OTA_WATCHDOG_FD) || watchdog_ping() != 0)
+        return fail("stock launcher binding, supervisor or inherited watchdog invalid");
+
+    /* Use only the private RAM directory, with no inherited stock sockets. */
+    for (int i = 3; i < 1024; ++i) if (i != OTA_WATCHDOG_FD) close(i);
+    umask(077);
+    int dir = open(STAGE, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0 || fstat(dir, &st) || st.st_uid != 0 ||
+        (st.st_mode & 0777) != 0700)
+        return fail("stock staging directory invalid");
+    int log = openat(dir, STOCK_LOG, O_WRONLY | O_APPEND | O_CREAT |
+                     O_NOFOLLOW | O_CLOEXEC, 0600);
+    int null = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (log < 0 || null < 0 || dup2(log, STDOUT_FILENO) < 0 ||
+        dup2(log, STDERR_FILENO) < 0 || dup2(null, STDIN_FILENO) < 0)
+        return fail("stock launcher log setup failed");
+    close(log);
+    close(null);
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    setvbuf(stderr, NULL, _IOLBF, 0);
+
+    /* A previous or partially staged trigger must never start a flash. */
+    unlinkat(dir, STOCK_INSTALL, 0);
+    unlinkat(dir, STOCK_CANCEL, 0);
+    if (fstatat(dir, OTA_INSTALL_LOCK, &st, AT_SYMLINK_NOFOLLOW) == 0)
+        return fail("stock installer reservation already exists");
+
+    /* Stock's application heartbeat will cease when anyka_ipc is replaced.
+     * Freeze its supervisor only AFTER our first successful ioctl. This
+     * prevents software-triggered reboots while we await confirmation. */
+    if (watchdog_ping() != 0 || kill(supervisor, SIGSTOP) != 0 ||
+        wait_stopped(supervisor) != 0) {
+        (void)kill(supervisor, SIGCONT);
+        return fail("stock supervisor could not be paused");
+    }
+    printf("Stock supervisor paused; inherited watchdog feeding; launcher=%ld supervisor=%ld\n",
+           (long)getpid(), (long)supervisor);
+    int dry_ok = stock_run_child(dir, 1) == 0;
+    printf("STOCK DRY RUN: %s; no APP write before explicit install trigger\n",
+           dry_ok ? "OK" : "FAILED");
+    printf("STOCK CONFIRMATION: expires in %d seconds\n", STOCK_WAIT_SECONDS);
+
+    unsigned ticks = dry_ok ? 0u : STOCK_WAIT_SECONDS * 4u;
+    int restore_attempted = 0, install_attempted = 0;
+    for (;;) {
+        if (watchdog_ping() != 0) perror("stock launcher KEEPALIVE");
+        int cancel = stock_command(dir, STOCK_CANCEL, "cancel\n");
+        if (!install_attempted && (cancel || (!restore_attempted && ++ticks >= STOCK_WAIT_SECONDS * 4u))) {
+            restore_attempted = 1;
+            dry_ok = 0;
+            if (stock_restore(supervisor, &self) == 0) return 0;
+            fprintf(stderr, "STOCK CANCEL FAILED: watchdog feeding retained\n");
+        }
+        if (stock_command(dir, STOCK_INSTALL, "install\n")) {
+            if (!dry_ok) fprintf(stderr, "Install refused: stock dry run failed\n");
+            else {
+                install_attempted = 1;
+                printf("STOCK INSTALL: explicit confirmation received\n");
+                if (stock_run_child(dir, 0) != 0)
+                    fprintf(stderr, "Stock worker exited unsuccessfully; inspect log\n");
+                /* Do not retry automatically, including after errors. */
+                dry_ok = 0;
+            }
+        }
+        usleep(250000);
+    }
+}
+#endif
+
+int main(int argc, char **argv)
+{
+#ifdef LSC_OTA_STOCK_BOOTSTRAP
+    if (argc == 2 && !strcmp(argv[1], "--preflight"))
+        return worker_entry(argc, argv);
+    return stock_launcher();
+#else
+    return worker_entry(argc, argv);
+#endif
 }
