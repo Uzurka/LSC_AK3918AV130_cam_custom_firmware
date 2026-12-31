@@ -63,3 +63,27 @@ obj/
 # OS Specific
 .DS_Store
 Thumbs.db
+
+# Local build configuration
+/build.local.mk
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Firmware build workspaces
+/src/ak_rtsp/build-v*/
+
+# OTA executables
+/src/ak_rtsp/ota_worker
+/src/ak_rtsp/stock_bootstrap
+
+# Local audio test samples
+/src/ak_rtsp/hello_you.mp3
+/src/ak_rtsp/wifi_connected.mp3
+
+# Local experimental patches
+/src/ak_rtsp/isp-quality-v1.6.0-test*.patch
+/src/ak_rtsp/stock-6.2802.78.158-v1.5.0.patch
+/src/ak_rtsp/stock-ota-bootstrap-v1.5.0.patch
+/src/ak_rtsp/unified-build-v1.5.0.patch
