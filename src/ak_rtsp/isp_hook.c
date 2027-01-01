@@ -95,7 +95,7 @@ static long _sc2(long n, long a, long b)
 #define SET_EXPOSURE       0x8004498aU   /* write 0x720-byte exposure attr */
 #define GET_AE_RUN_INFO    0x80044952U   /* read  36-byte AE stats         */
 #define GET_3D_NR_STAT     0x80044970U   /* read  0x608-byte scene stats — polled by all 3A threads at 15Hz; may tick ISP AE */
-#define GET_AE_STAT_INFO   0x80044991U   /* read  0xc0-byte AE stat info   */
+#define GET_AE_STAT_INFO   0x80044991U   /* read  AE stat info (0xc0c in GC20C3 driver) */
 #define SET_WB_ATTR        0x80044986U   /* write WB R/G/B gains           */
 #define GET_WB_ATTR        0x80044987U   /* read  WB attr                  */
 #define SENSOR_SETREG      0x4004496bU   /* write sensor I2C reg (8 bytes) */

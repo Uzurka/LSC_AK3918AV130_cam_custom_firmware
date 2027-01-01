@@ -59,7 +59,7 @@ dotnet run -c Release
 [WinUI 3 Tuning Tab] ──(TCP :8091)──> [ak_rtsp control.c server]
        │                                     │
        ├─ SET ae.speed 7 ──────────────────> ├─ Re-applies to ISP via isp_tunnel()
-       ├─ GET ae.exp_max ──────────────────> ├─ Reads live hardware register state
+       ├─ GET ae.exp_max ──────────────────> ├─ Reads requested exposure override
        └─ LOG stream ──────────────────────> └─ Redirects stdout to control socket
 ```
 
@@ -68,3 +68,16 @@ The control server uses a simple ASCII text protocol:
 - `GET <param>` — Queries a single parameter value.
 - `SET <param> <value>` — Updates a parameter live without requiring a camera restart.
 - `LOG <message>` — Real-time asynchronous stdout logs pushed from the firmware to the desktop app.
+
+
+### v1.7.0 ISP and exposure diagnostics
+
+Use the TCP interface directly for `GET isp.quality` and
+`GET ae.effective`. The latter reports the verified driver cache,
+calibrated values and requested overrides, not actual shutter time.
+Experimental exposure writes require a verified day profile with stock
+metering; set a field to 0 to restore its calibrated value. Profile
+reload/restart clears the experimental overrides. See
+[ISP quality experiments](isp_quality_experiments.md) for supported
+values and the calibration gates. The TCP diagnostics are not a claim
+that every control has a dedicated WinUI widget.

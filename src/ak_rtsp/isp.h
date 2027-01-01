@@ -82,6 +82,33 @@ void isp_quality_set_ready(int ready);
 int isp_quality_report(char *out, size_t cap);
 int isp_set_awb_experimental(int auto_mode);
 
+/* Experimental, volatile day-only tone mapping controls. ON restores the
+ * calibrated WDR groups, enables the first five LCE main flags, or
+ * enables the calibrated Y gamma control bit.
+ * STOCK restores the exact calibration; OFF clears the control field(s).
+ * Unknown profiles/ABI or unverified readbacks refuse further writes. */
+enum isp_tone_module { ISP_TONE_WDR, ISP_TONE_LCE, ISP_TONE_Y_GAMMA };
+enum isp_tone_override {
+    ISP_TONE_STOCK, ISP_TONE_ON, ISP_TONE_OFF, ISP_TONE_UNKNOWN
+};
+int isp_set_tone_experimental(enum isp_tone_module module,
+                              enum isp_tone_override requested);
+
+/* Day-only metering A/B: calibrated stock or fixed central mask, with
+ * conservative blending, verified cache and restore before AE reload. */
+enum isp_meter_mode { ISP_METER_STOCK, ISP_METER_CENTER, ISP_METER_WIDE, ISP_METER_UNKNOWN };
+int isp_set_meter_experimental(enum isp_meter_mode mode);
+
+/* Exposure tuning, bounded to the verified day profile. Values of zero
+ * restore the calibrated field. Readback is the driver cache, not shutter time. */
+enum isp_ae_field {
+    ISP_AE_EXP_MAX, ISP_AE_STABLE_RANGE, ISP_AE_HOLD_RANGE, ISP_AE_SPEED,
+    ISP_AE_FIELDS
+};
+void isp_ae_get_requested(uint32_t out[ISP_AE_FIELDS]);
+int isp_ae_set_override(enum isp_ae_field field, uint32_t value);
+int isp_ae_report(char *out, size_t cap);
+
 /* Startup-only 3DNR DMA experiment. No live remapping. */
 int isp_3dnr_prepare_experimental(void);
 void isp_3dnr_release(void);

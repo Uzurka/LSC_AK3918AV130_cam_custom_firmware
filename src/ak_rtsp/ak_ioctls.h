@@ -43,6 +43,10 @@
 #define ISP_INNER_GET_3D_NR        0x80044930  /* 7180 bytes */
 #define ISP_INNER_GET_3D_NR_REF    0x80044968  /* 24 bytes: DMA regions */
 #define ISP_INNER_GET_3D_NR_SIZE   0x80044985  /* 12 bytes */
+/* ak_isp.ko dispatch and copy_to_user sizes, verified on GC20C3. */
+#define ISP_INNER_GET_WDR          0x8004491c  /* 16936 bytes (0x4228) */
+#define ISP_INNER_GET_LCE          0x8004498f  /* 1500 bytes (0x5dc) */
+#define ISP_INNER_GET_Y_GAMMA      0x80044976  /* 302 bytes (0x12e) */
 
 /* Frame rate config */
 #define ISP_INNER_SET_FRAME_RATE   0x4004494e  /* AK_ISP_set_frame_rate    @ 0x00145730   */
@@ -50,7 +54,12 @@
 
 /* Scene statistics */
 #define ISP_INNER_GET_3D_NR_STAT   0x80044970  /* AK_ISP_get_3d_nr_stat_info 0x608 B      */
-#define ISP_INNER_GET_AE_STAT      0x80044991  /* AK_ISP_get_ae_stat_info  0xc0 B         */
+/* The actual copy size is 0xc0c, not 0xc0. Verified in ak_isp.ko:
+ * three blocks of 256 u32 bin counts followed by one u32 accumulator. */
+#define ISP_INNER_GET_AE_STAT      0x80044991  /* AK_ISP_get_ae_stat_info  3084 B        */
+/* Verified cached extended-zone mask getter: 128 u16 cells + u16 blend. */
+#define ISP_INNER_SET_AE_ZWEIGHT   0x8004499e  /* 258 bytes, verified driver ABI */
+#define ISP_INNER_GET_AE_ZWEIGHT   0x8004499f  /* 258 bytes, cached attribute */
 
 /* 3D NR reference frame dimensions */
 #define ISP_INNER_3D_NR_REF        0x40044967  /* AK_ISP_set_3d_nr_ref_attr {w,h}         */

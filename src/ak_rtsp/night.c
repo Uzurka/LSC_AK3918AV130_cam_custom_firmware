@@ -270,18 +270,8 @@ static void switch_to_night(void)
         isp_apply_conf_sensor_fps();   /* like stock init_fps_info() */
         isp_reset_picture_baselines();
     }
-    /* The pipeline reload just re-sent module 0x14 (AE), which includes its
-     * own EXPOSURE sub-block — the exact same "reset the dead-band/exp_max
-     * fields back to sensor_isp.conf's raw defaults" risk the old set_frame_rate()'s
-     * own comment already documents for SET_FRAME_RATE, now happening AFTER
-     * that reapplication instead of before it. Re-apply once more so
-     * whatever AE tuning is currently configured survives the full reload,
-     * not just the frame-rate call. */
-    {
-        ae_tuning_t t;
-        ae_get_tuning(&t);
-        ae_set_tuning(&t);
-    }
+    /* Exposure A/B overrides are temporary and cleared by the profile loader.
+     * Do not carry day exposure limits into IR/night calibration. */
 }
 
 static void switch_to_day(void)
@@ -296,13 +286,7 @@ static void switch_to_day(void)
         isp_apply_conf_sensor_fps();   /* like stock init_fps_info() */
         isp_reset_picture_baselines();
     }
-    /* See switch_to_night()'s matching comment — the reload can reset AE
-     * dead-band/exp_max fields, re-apply current tuning to be safe. */
-    {
-        ae_tuning_t t;
-        ae_get_tuning(&t);
-        ae_set_tuning(&t);
-    }
+    /* The day profile is restored without re-applying experimental limits. */
 }
 
 static void *night_loop(void *arg)

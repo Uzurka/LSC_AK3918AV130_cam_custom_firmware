@@ -8,7 +8,7 @@
  * AEC_CUSTOM defined (`make aec-custom`). Never runs alongside ae.c's own tick loop -- main.c
  * calls exactly one of ae_start()/aec_custom_start() depending on the build flag, chosen once at
  * startup, never switched at runtime. ae.c itself (ae_init_isp_params(), ae_tuning_t,
- * ae_get_tuning()/ae_set_tuning(), ae_report_stats()) stays compiled in either way -- night.c and
+ * ae_get_tuning()/ae_set_enabled(), ae_report_stats()) stays compiled in either way -- night.c and
  * control.c depend on those regardless of which loop is driving exposure.
  *
  * Suspends the on-chip AE algorithm (ISP_INNER_AE_SUSPEND) for the process lifetime once started;

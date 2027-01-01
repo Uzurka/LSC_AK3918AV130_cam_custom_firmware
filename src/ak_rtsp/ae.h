@@ -30,8 +30,9 @@ void ae_report_stats(int lum, uint32_t hw_exp, uint32_t hw_sgain, uint32_t hw_is
 
 /* Live-tunable AE parameters, for control.c's TCP tuning server.
  * enabled=0 freezes exposure at its current value (AE tick skipped). */
-/* A value of 0 means "no override": the field keeps whatever sensor_isp.conf
- * loaded, exactly like stock anyka_ipc (which never rewrites the AE attr). */
+/* Values describe requested overrides (zero restores calibration).
+ * Effective driver-cache fields are available via GET ae.effective.
+ * Profile reload clears exposure overrides; the tick switch is independent. */
 typedef struct {
     int stable_range;  /* exp_stable_range dead-band, pub[9] (0 = conf) */
     int hold_range;    /* exp_hold_range, pub[10] (0 = conf) */
@@ -43,8 +44,5 @@ typedef struct {
 
 void ae_get_tuning(ae_tuning_t *out);
 
-/* Applies the given tuning immediately via GET+modify+SET_EXPOSURE. Returns
- * 0 on success, -1 on ioctl failure (values are still stored in case the
- * ISP fd isn't ready yet — a later ae_setup()/manual retry will pick them
- * up). */
-int ae_set_tuning(const ae_tuning_t *in);
+/* Enable/disable the native AE tick; does not write exposure attributes. */
+void ae_set_enabled(int enabled);

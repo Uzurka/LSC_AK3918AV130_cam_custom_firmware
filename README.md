@@ -29,6 +29,7 @@ This fork builds on that work with hardware OSD, RTSP reliability improvements, 
 |---|---|
 | Local streaming | Native RTSP server on TCP port 554, with no Tuya cloud dependency |
 | Video | Hardware-encoded 1920 × 1080 H.264, VBR+ rate control |
+| Image quality | Calibrated automatic day white balance, verified temporal noise reduction (3DNR), and guarded experimental ISP tuning |
 | H.264 compatibility | Cached SPS/PPS in SDP and stream initialization on IDR frames |
 | Hardware OSD | Transparent date/time and Wi-Fi signal overlay, refreshed every second using triple-buffered DMA |
 | Time synchronization | Configurable NTP server and POSIX timezone |
@@ -379,10 +380,40 @@ Relevant defaults:
 | `night.forced_night_hw_exp` | 1000 |
 | `talk.duplex` | 0 (half-duplex) |
 | `venc.minqp` | 28 (read-only) |
-| `venc.maxqp` | 43 (read-only) |
-| VBR+ maximum bitrate | 1536 kbps |
+| `venc.maxqp` | 36 (requested, read-only) |
+| VBR+ maximum bitrate | 3072 kbps (requested) |
 
 Live tuning changes are runtime-only; use the supported persistent configuration files for startup settings. The control socket can stay open to stream logs after sending a reply, so a netcat timeout does not necessarily mean the command failed. Inspect the returned response.
+
+The preferred image-quality settings introduced in v1.6.0 are retained in
+v1.7.0: verified 3DNR reference buffers, automatic day white balance,
+and VBR+ at a requested maximum of 3072 kbps with QP 28–36.
+The startup guard and optional `/etc/config/image_quality.conf` can select
+different settings, including the conservative fallback (1536 kbps,
+QP 28–43, manual day WB and no 3DNR mapping).
+
+### Experimental ISP tuning (v1.7.0)
+
+The default tone mapping and exposure calibration are unchanged from v1.6.0.
+The new controls are opt-in, volatile and guarded by verified day-profile
+readback; they are not new globally enabled image enhancements.
+
+| Control | Values / purpose |
+|---|---|
+| `GET isp.quality` | ISP readback including WDR, LCE, Y gamma and AE diagnostics |
+| `SET isp.wdr` | `stock\|on\|off` (on restores stock enabled groups) |
+| `SET isp.lce` | `stock\|on\|off` |
+| `SET isp.y_gamma` | `stock\|on\|off` |
+| `SET isp.ae_meter` | `stock\|center\|wide` |
+| `GET ae.effective` | Driver-cached exposure limits and requested overrides |
+| `SET ae.exp_max`, `ae.stable_range`, `ae.hold_range`, `ae.speed` | Bounded day-only overrides with stock metering; 0 restores the calibrated field |
+
+For the pipe-separated choices above, use just one value per SET. Exposure
+cache readback is not a measurement of actual shutter time. The experimental
+overrides reset on the applicable profile reload or daemon restart. Restore
+each setting to stock after testing and restore automatic night mode.
+See [ISP quality experiments](docs/isp_quality_experiments.md) for the
+calibration gates, rollback behavior, limitations and reproducible tests.
 
 ### Local HTTP API
 
@@ -515,8 +546,8 @@ Restrict the camera's management ports to trusted hosts. Allow only the minimum 
 
 ## Known limitations
 
-- Brief artifacts may occur at RTSP reconnect or decoder initialization. The original VBR+ encoder settings (1536 kbps, QP 28–43) are retained for stability.
-- ISP tuning and image quality may still differ from the stock Tuya firmware. Automatic white balance is not implemented; the existing pipeline uses fixed calibrated gains.
+- Brief artifacts may occur at RTSP reconnect or decoder initialization. The preferred VBR+ settings request 3072 kbps and QP 28–36; actual bitrate and frame quality depend on the scene and driver.
+- ISP tuning and image quality may still differ from the stock Tuya firmware. Day AWB and 3DNR are enabled in the preferred profile; experimental tone mapping and exposure overrides remain opt-in and are not proven improvements across all scenes.
 - Full-duplex acoustic echo cancellation is not implemented. Half-duplex suppresses microphone audio during speaker activity and for a short tail. Acoustic feedback is possible when the viewer's device is close to the camera.
 - The playback loopback probe is experimental and disabled by default; it is not an implemented echo canceller.
 - NTP synchronization can take time after a cold boot.
@@ -622,6 +653,7 @@ Refer to the serial console documentation below for prerequisites.
 - [Camera ISP, audio and pipeline architecture](docs/camera_and_audio_pipeline.md)
 - [Hardware OSD reverse engineering](docs/osd_reverse_engineering.md)
 - [Serial console & live tuning](docs/serial_console_and_camera_tuning.md)
+- [ISP quality experiments](docs/isp_quality_experiments.md)
 - [Building from your own original firmware](docs/building_your_own_firmware.md)
 
 Parts of the technical documentation were inherited from upstream and may describe earlier implementation stages. Consult the current source and release notes for changes specific to this fork.

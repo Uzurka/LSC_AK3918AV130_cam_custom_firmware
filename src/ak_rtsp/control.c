@@ -191,6 +191,15 @@ static void do_get(int fd, const char *param)
         return;
     }
 
+    if (!strcmp(param, "ae.effective")) {
+        char report[256];
+        if (isp_ae_report(report, sizeof(report)) != 0)
+            reply(fd, "ERR ae.effective: %s", strerror(errno));
+        else
+            reply(fd, "%s", report);
+        return;
+    }
+
     ae_tuning_t    a; ae_get_tuning(&a);
     night_tuning_t n; night_get_tuning(&n);
 
@@ -232,7 +241,6 @@ static void do_get(int fd, const char *param)
 
 static void do_set(int fd, const char *param, const char *value)
 {
-    ae_tuning_t    a; ae_get_tuning(&a);
     night_tuning_t n; night_get_tuning(&n);
 
     if (!strcmp(param, "isp.awb")) {
@@ -247,31 +255,72 @@ static void do_set(int fd, const char *param, const char *value)
         reply(fd, "OK isp.awb=%s (until day/night reload or restart)", value);
         return;
     }
+    if (!strcmp(param, "isp.ae_meter")) {
+        enum isp_meter_mode requested;
+        if (!strcmp(value, "stock")) requested = ISP_METER_STOCK;
+        else if (!strcmp(value, "center")) requested = ISP_METER_CENTER;
+        else if (!strcmp(value, "wide")) requested = ISP_METER_WIDE;
+        else { reply(fd, "ERR isp.ae_meter must be stock, center or wide"); return; }
+        if (isp_set_meter_experimental(requested) != 0) {
+            reply(fd, "ERR isp.ae_meter (verified day grid required): %s", strerror(errno));
+            return;
+        }
+        reply(fd, "OK isp.ae_meter=%s (temporary; until exposure/profile reload or restart)", value);
+        return;
+    }
+    if (!strcmp(param, "isp.wdr") || !strcmp(param, "isp.lce") ||
+        !strcmp(param, "isp.y_gamma")) {
+        enum isp_tone_module module =
+            !strcmp(param, "isp.wdr") ? ISP_TONE_WDR :
+            !strcmp(param, "isp.lce") ? ISP_TONE_LCE : ISP_TONE_Y_GAMMA;
+        enum isp_tone_override requested;
+        if (!strcmp(value, "stock")) requested = ISP_TONE_STOCK;
+        else if (!strcmp(value, "on")) requested = ISP_TONE_ON;
+        else if (!strcmp(value, "off")) requested = ISP_TONE_OFF;
+        else { reply(fd, "ERR %s must be stock, on or off", param); return; }
+        if (isp_set_tone_experimental(module, requested) != 0) {
+            reply(fd, "ERR %s (verified day profile required): %s", param, strerror(errno));
+            return;
+        }
+        reply(fd, "OK %s=%s (%s; until profile reload or restart)", param, value,
+              requested != ISP_TONE_ON ? "temporary" :
+              module == ISP_TONE_WDR ? "calibrated groups" :
+              module == ISP_TONE_LCE ? "day groups 0-4" : "calibrated curve");
+        return;
+    }
     if (!strcmp(param, "isp.quality")) {
         reply(fd, "ERR isp.quality is read-only");
         return;
     }
 
-    if (!strcmp(param, "ae.stable_range")) {
-        a.stable_range = atoi(value);
-        ae_set_tuning(&a);
-        reply(fd, "OK ae.stable_range=%d", a.stable_range);
-    } else if (!strcmp(param, "ae.hold_range")) {
-        a.hold_range = atoi(value);
-        ae_set_tuning(&a);
-        reply(fd, "OK ae.hold_range=%d", a.hold_range);
-    } else if (!strcmp(param, "ae.speed")) {
-        a.speed = atoi(value);
-        ae_set_tuning(&a);
-        reply(fd, "OK ae.speed=%d", a.speed);
-    } else if (!strcmp(param, "ae.exp_max")) {
-        a.exp_max = atoi(value);
-        ae_set_tuning(&a);
-        reply(fd, "OK ae.exp_max=%d", a.exp_max);
+    if (!strcmp(param, "ae.stable_range") || !strcmp(param, "ae.hold_range") ||
+        !strcmp(param, "ae.speed") || !strcmp(param, "ae.exp_max")) {
+        char *end;
+        errno = 0;
+        unsigned long v = strtoul(value, &end, 10);
+        if (value[0] < '0' || value[0] > '9' || *end ||
+            errno == ERANGE || v > 32767) {
+            reply(fd, "ERR %s must be an unsigned integer or 0 for stock", param);
+            return;
+        }
+        enum isp_ae_field field = !strcmp(param, "ae.exp_max") ? ISP_AE_EXP_MAX :
+            !strcmp(param, "ae.stable_range") ? ISP_AE_STABLE_RANGE :
+            !strcmp(param, "ae.hold_range") ? ISP_AE_HOLD_RANGE : ISP_AE_SPEED;
+        if (isp_ae_set_override(field, (uint32_t)v) != 0) {
+            reply(fd, "ERR %s (verified day, stock meter, bounded value): %s",
+                  param, strerror(errno));
+            return;
+        }
+        reply(fd, "OK %s=%lu (verified cache; until profile reload or restart)", param, v);
     } else if (!strcmp(param, "ae.enabled")) {
-        a.enabled = atoi(value) ? 1 : 0;
-        ae_set_tuning(&a);
-        reply(fd, "OK ae.enabled=%d", a.enabled);
+        if (strcmp(value, "0") && strcmp(value, "1")) {
+            reply(fd, "ERR ae.enabled must be 0 or 1");
+            return;
+        }
+        ae_set_enabled(value[0] == '1');
+        reply(fd, "OK ae.enabled=%d", value[0] == '1');
+    } else if (!strcmp(param, "ae.effective")) {
+        reply(fd, "ERR ae.effective is read-only");
     } else if (!strcmp(param, "night.mode")) {
         night_override_t m;
         if (night_mode_parse(value, &m) != 0) {

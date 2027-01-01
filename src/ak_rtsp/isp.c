@@ -144,6 +144,27 @@ static int g_quality_ready;
 static int g_quality_profile = -1;
 static int g_day_awb_auto = 1;
 static int isp_apply_day_wb_unlocked(int auto_mode);
+static void meter_restore_before_exposure_unlocked(void);
+static enum isp_meter_mode g_meter_mode = ISP_METER_STOCK;
+static int g_meter_touched; /* Only restore a mask we attempted to write. */
+static int g_meter_cal_verified;
+#define AE_EXPOSURE_BYTES 0x720U
+/* Four public exposure words (0x1c + word index * 4). Never change
+ * exp_time_min, gain limits, exp_step or the calibration tables. */
+static const unsigned g_ae_offsets[ISP_AE_FIELDS] = {28, 64, 68, 72};
+static uint32_t g_ae_stock[ISP_AE_FIELDS], g_ae_requested[ISP_AE_FIELDS];
+static uint32_t g_ae_stock_min, g_ae_stock_step;
+static int g_ae_stock_valid, g_ae_fps_ready, g_ae_unknown;
+
+#define AE_GRID_INDEX_OFF 296U
+#define AE_ZONE_COLS 16U
+#define AE_ZONE_ROWS 8U
+#define AE_ZONE_COUNT (AE_ZONE_COLS * AE_ZONE_ROWS)
+#define AE_ZWEIGHT_BYTES ((AE_ZONE_COUNT + 1U) * 2U)
+#define AE_GRID_BYTES (4U + AE_ZONE_COUNT * 2U)
+#define AE_DAY_GRID_HASH UINT32_C(0xa5dc3ff5)
+#define AE_CENTER_BLEND 4U
+
 
 /* Selected once before any device or thread starts. */
 void isp_set_day_awb_policy(int auto_mode)
@@ -152,7 +173,12 @@ void isp_set_day_awb_policy(int auto_mode)
 }
 #define WB_BYTES 2016U
 #define AWB_TABLE_OFFSET 24U
-#define QUALITY_MAX_BYTES 9376U
+#define WDR_BYTES 16936U
+#define LCE_BYTES 1500U
+#define Y_GAMMA_BYTES 302U
+#define Y_GAMMA_POINTS 129U
+#define Y_GAMMA_FLAG_OFF 290U
+#define QUALITY_MAX_BYTES WDR_BYTES
 static void *g_nr3_map = MAP_FAILED;
 static size_t g_nr3_map_len;
 static size_t g_nr3_page_len;
@@ -190,6 +216,108 @@ static size_t quality_nonzero(const uint8_t *p, size_t n)
     return count;
 }
 
+/* Read-only instrumentation of the existing tone/contrast SETs. These are
+ * calibration-file bytes presented to the ioctl, not driver readback.
+ * Never infer their on/off state from a nonzero payload or a successful
+ * SET. Driver readback below is also cached attributes, not hardware. */
+#define TONE_PREFIX_BYTES 32U
+struct tone_calibration {
+    const char *name;
+    uint32_t cmd;
+    size_t size, nonzero;
+    uint32_t hash;
+    int sent, result, error;
+    uint8_t prefix[TONE_PREFIX_BYTES];
+};
+static struct tone_calibration g_tone_cal[] = {
+    {.name = "WDR_CFG", .cmd = ISP_INNER_WDR},
+    {.name = "LCE_CFG", .cmd = ISP_INNER_LCE},
+    {.name = "RGB_GAMMA_CFG", .cmd = ISP_INNER_RGB_GAMMA},
+    {.name = "Y_GAMMA_CFG", .cmd = ISP_INNER_Y_GAMMA},
+    {.name = "CONTRAST_CFG", .cmd = ISP_INNER_CONTRAST},
+};
+#define TONE_CAL_COUNT (sizeof(g_tone_cal) / sizeof(g_tone_cal[0]))
+
+/* Observed GC20C3 layout, with exact known day calibration fingerprints.
+ * Retain immutable calibration bytes for byte-for-byte restoration, not
+ * vendor payload constants. All access under the existing quality lock. */
+static uint8_t g_wdr_baseline[WDR_BYTES], g_lce_baseline[LCE_BYTES];
+static uint8_t g_y_gamma_baseline[Y_GAMMA_BYTES];
+struct tone_spec {
+    const char *name;
+    uint32_t set_cmd, get_cmd;
+    size_t bytes, stride, flag_a, flag_b;
+    uint32_t day_hash;
+    uint8_t *baseline;
+    int baseline_valid;
+    enum isp_tone_override override;
+};
+static struct tone_spec g_tone_specs[] = {
+    [ISP_TONE_WDR] = {
+        "WDR_GET", ISP_INNER_WDR, ISP_INNER_GET_WDR,
+        WDR_BYTES, 996, 4, 988, UINT32_C(0xf8ecb136),
+        g_wdr_baseline, 0, ISP_TONE_STOCK
+    },
+    [ISP_TONE_LCE] = {
+        "LCE_GET", ISP_INNER_LCE, ISP_INNER_GET_LCE,
+        LCE_BYTES, 88, 0, 2, UINT32_C(0xa6d2bd38),
+        g_lce_baseline, 0, ISP_TONE_STOCK
+    },
+    [ISP_TONE_Y_GAMMA] = {
+        "Y_GAMMA_GET", ISP_INNER_Y_GAMMA, ISP_INNER_GET_Y_GAMMA,
+        Y_GAMMA_BYTES, 0, Y_GAMMA_FLAG_OFF, 0, UINT32_C(0xffde0292),
+        g_y_gamma_baseline, 0, ISP_TONE_STOCK
+    },
+};
+#define TONE_SPEC_COUNT (sizeof(g_tone_specs) / sizeof(g_tone_specs[0]))
+
+static const char *tone_override_name(enum isp_tone_override value)
+{
+    switch (value) {
+    case ISP_TONE_STOCK: return "stock";
+    case ISP_TONE_ON: return "on";
+    case ISP_TONE_OFF: return "off";
+    default: return "unknown";
+    }
+}
+
+static struct tone_calibration *tone_find(uint32_t cmd)
+{
+    for (size_t i = 0; i < TONE_CAL_COUNT; ++i)
+        if (g_tone_cal[i].cmd == cmd) return &g_tone_cal[i];
+    return NULL;
+}
+
+static void tone_reset(void)
+{
+    for (size_t i = 0; i < TONE_SPEC_COUNT; ++i) {
+        g_tone_specs[i].baseline_valid = 0;
+        g_tone_specs[i].override = ISP_TONE_STOCK;
+    }
+    for (size_t i = 0; i < TONE_CAL_COUNT; ++i) {
+        struct tone_calibration *t = &g_tone_cal[i];
+        t->size = t->nonzero = 0;
+        t->hash = 0;
+        t->sent = t->result = t->error = 0;
+        memset(t->prefix, 0, sizeof(t->prefix));
+    }
+}
+
+static void tone_capture(struct tone_calibration *t, const uint8_t *p, size_t n)
+{
+    t->size = n;
+    t->nonzero = quality_nonzero(p, n);
+    t->hash = quality_hash(p, n);
+    memset(t->prefix, 0, sizeof(t->prefix));
+    memcpy(t->prefix, p, n < sizeof(t->prefix) ? n : sizeof(t->prefix));
+    for (size_t i = 0; i < TONE_SPEC_COUNT; ++i) {
+        struct tone_spec *spec = &g_tone_specs[i];
+        if (spec->set_cmd != t->cmd) continue;
+        spec->baseline_valid = n == spec->bytes;
+        if (spec->baseline_valid) memcpy(spec->baseline, p, n);
+    }
+}
+
 static uint32_t quality_u32(const uint8_t *p)
 {
     uint32_t v;
@@ -214,6 +342,24 @@ static void quality_put16(uint8_t *p, uint16_t v)
     memcpy(p, &v, sizeof(v));
 }
 
+static void ae_cal_reset_unlocked(void)
+{
+    memset(g_ae_requested, 0, sizeof(g_ae_requested));
+    g_ae_stock_valid = g_ae_fps_ready = g_ae_unknown = 0;
+}
+
+static void ae_cal_capture_unlocked(const uint8_t *p, int sent)
+{
+    for (unsigned i = 0; i < ISP_AE_FIELDS; ++i)
+        g_ae_stock[i] = quality_u32(p + g_ae_offsets[i]);
+    g_ae_stock_min = quality_u32(p + 32);
+    g_ae_stock_step = quality_u32(p + 60);
+    g_ae_stock_valid = sent && g_ae_stock_min > 0 &&
+        g_ae_stock[ISP_AE_EXP_MAX] >= g_ae_stock_min &&
+        g_ae_stock_step > 0 &&
+        g_ae_stock[ISP_AE_EXP_MAX] >= g_ae_stock_step;
+}
+
 static struct quality_block *quality_find(uint32_t cmd)
 {
     for (size_t i = 0; i < QUALITY_BLOCKS; ++i)
@@ -230,6 +376,8 @@ static int isp_send_modules(FILE *f, const char *log_prefix)
 {
     int ret = 0;
     int mod;
+    tone_reset();
+    g_meter_cal_verified = 0;
     for (size_t i = 0; i < QUALITY_BLOCKS; ++i)
         g_quality_blocks[i].sent = 0;
     for (mod = 0; mod < ISP_MODULE_COUNT; mod++) {
@@ -267,8 +415,32 @@ static int isp_send_modules(FILE *f, const char *log_prefix)
         ret = -1; \
         break; \
     } \
+    if ((uint32_t)(cmd) == ISP_INNER_EXPOSURE && \
+        (payload_off > block_size || AE_EXPOSURE_BYTES > block_size - payload_off)) { \
+        fprintf(stderr, "%s: truncated exposure payload\n", log_prefix); \
+        ret = -1; break; \
+    } \
     w.inner_cmd = (cmd); w.payload = block + payload_off; \
+    struct tone_calibration *tc = tone_find((cmd)); \
+    if (tc) tone_capture(tc, block + payload_off, block_size - payload_off); \
+    if (((uint32_t)w.inner_cmd == ISP_INNER_WDR && block_size - payload_off < WDR_BYTES) || \
+        ((uint32_t)w.inner_cmd == ISP_INNER_LCE && block_size - payload_off < LCE_BYTES) || \
+        ((uint32_t)w.inner_cmd == ISP_INNER_Y_GAMMA && block_size - payload_off < Y_GAMMA_BYTES)) { \
+        fprintf(stderr, "%s: truncated tone payload mod 0x%02x\n", log_prefix, mod); \
+        tc->sent = 0; tc->result = -1; tc->error = EINVAL; \
+        ret = -1; break; \
+    } \
     int send_ret = ioctl(g_isp_fd, ISP_IOCTL_CMD, &w); \
+    if ((uint32_t)(cmd) == ISP_INNER_EXPOSURE) \
+        ae_cal_capture_unlocked(block + payload_off, send_ret == 0); \
+    if ((uint32_t)(cmd) == ISP_INNER_EXPOSURE) \
+        g_meter_cal_verified = send_ret == 0 && \
+            quality_hash(block + payload_off + AE_GRID_INDEX_OFF, AE_GRID_BYTES) == AE_DAY_GRID_HASH; \
+    if (tc) { \
+        tc->sent = send_ret == 0 ? 1 : -1; \
+        tc->result = send_ret; \
+        tc->error = send_ret < 0 ? errno : 0; \
+    } \
     if (send_ret < 0) \
         fprintf(stderr, "%s: mod 0x%02x cmd 0x%08x: %s\n", \
                 log_prefix, mod, (cmd), strerror(errno)); \
@@ -356,6 +528,7 @@ static int isp_send_modules(FILE *f, const char *log_prefix)
 
 static int isp_pipeline_init_unlocked(void)
 {
+    tone_reset();
     FILE *f = fopen(SENSOR_ISP_CONF, "rb");
     if (!f) { perror("isp_pipeline: fopen"); return -1; }
 
@@ -420,6 +593,7 @@ static int isp_skip_subfile_data(FILE *f)
  * only the ISP-side calibration. */
 static int isp_pipeline_init_night_unlocked(void)
 {
+    tone_reset();
     FILE *f = fopen(SENSOR_ISP_CONF, "rb");
     if (!f) { perror("isp_pipeline_night: fopen"); return -1; }
 
@@ -458,6 +632,8 @@ static int isp_pipeline_init_night_unlocked(void)
 int isp_pipeline_init(void)
 {
     pthread_mutex_lock(&g_quality_lock);
+    meter_restore_before_exposure_unlocked();
+    ae_cal_reset_unlocked();
     int ret = isp_pipeline_init_unlocked();
     g_quality_profile = ret == 0 ? 0 : -1;
     if (ret == 0) {
@@ -473,6 +649,8 @@ int isp_pipeline_init(void)
 int isp_pipeline_init_night(void)
 {
     pthread_mutex_lock(&g_quality_lock);
+    meter_restore_before_exposure_unlocked();
+    ae_cal_reset_unlocked();
     int ret = isp_pipeline_init_night_unlocked();
     g_quality_profile = ret == 0 ? 1 : -1;
     pthread_mutex_unlock(&g_quality_lock);
@@ -539,12 +717,21 @@ int isp_reapply_awb_ex(void)
 
 int isp_apply_conf_sensor_fps(void)
 {
+    pthread_mutex_lock(&g_quality_lock);
     uint32_t fps = g_conf_frame_rate[0];
-    if (fps == 0) return -1;
-    /* Same {fps,0,0,fps} payload as before, in a zero-padded buffer so the
-     * driver can never read past it. */
-    uint32_t s[8] = { fps, 0, 0, fps };
-    return isp_tunnel(ISP_INNER_SET_SENSOR_FPS, s);
+    int ret = -1;
+    g_ae_fps_ready = 0;
+    if (fps != 0) {
+        uint32_t payload[8] = { fps, 0, 0, fps };
+        ret = isp_tunnel(ISP_INNER_SET_SENSOR_FPS, payload);
+        g_ae_fps_ready = ret == 0;
+    } else {
+        errno = EINVAL;
+    }
+    int saved_errno = errno;
+    pthread_mutex_unlock(&g_quality_lock);
+    errno = saved_errno;
+    return ret;
 }
 
 int isp_tunnel(uint32_t inner_cmd, void *payload)
@@ -554,6 +741,19 @@ int isp_tunnel(uint32_t inner_cmd, void *payload)
     w.flag      = 1;
     w.inner_cmd = inner_cmd;
     w.payload   = payload;
+    /* The existing AE/brightness tuning can rewrite the base zone registers.
+     * Serialize that SET with the experiment, restoring its cache first.
+     * Profile loaders already hold this lock and use the direct ioctl. The
+     * native per-frame GET path is left unchanged. */
+    if (inner_cmd == ISP_INNER_SET_EXPOSURE) {
+        pthread_mutex_lock(&g_quality_lock);
+        meter_restore_before_exposure_unlocked();
+        int ret = ioctl(g_isp_fd, ISP_IOCTL_CMD, &w);
+        int saved_errno = errno;
+        pthread_mutex_unlock(&g_quality_lock);
+        errno = saved_errno;
+        return ret;
+    }
     return ioctl(g_isp_fd, ISP_IOCTL_CMD, &w);
 }
 
@@ -744,6 +944,150 @@ int isp_set_awb_experimental(int auto_mode)
     return ret;
 }
 
+/* Never modify coefficients, mode, or uncalibrated WDR tables. Group
+ * 0 is manual; groups 1..16 are the automatic environment groups.
+ * Y gamma has a separate flat 302-byte layout, not environment groups.
+ * _set_y_gamma_attr (.text+0x27208 in the inspected driver) programs
+ * 128 10-bit points from u16 offsets +2..256. At +290 it masks bit 0
+ * and copies it into register +140 bit 5. Only that calibrated control
+ * field is changed; preserve the curve and every other field verbatim. */
+static void tone_build_payload(const struct tone_spec *spec,
+                               enum isp_tone_override requested, uint8_t *out)
+{
+    memcpy(out, spec->baseline, spec->bytes);
+    if (spec->set_cmd == ISP_INNER_Y_GAMMA) {
+        if (requested != ISP_TONE_STOCK)
+            quality_put16(out + Y_GAMMA_FLAG_OFF, requested == ISP_TONE_ON);
+        return;
+    }
+    for (unsigned j = 0; j <= 16; ++j) {
+        uint8_t *group = out + 4 + j * spec->stride;
+        if (requested == ISP_TONE_OFF) {
+            quality_put16(group + spec->flag_a, 0);
+            quality_put16(group + spec->flag_b, 0);
+        } else if (requested == ISP_TONE_ON &&
+                   spec->set_cmd == ISP_INNER_LCE && j >= 1 && j <= 5) {
+            /* Use only the first five auto groups, the same active main
+             * flag range observed in the night calibration. The day
+             * coefficients and auxiliary flag remain unchanged. */
+            quality_put16(group + spec->flag_a, 1);
+        }
+    }
+}
+
+/* Verify the complete cached attribute before and after each change.
+ * A driver SET failure may already have modified its state: restore and
+ * verify the previous payload in either failure case. */
+static int tone_get_exact(const struct tone_spec *spec, uint8_t *check,
+                          const uint8_t *expected)
+{
+    memset(check, 0, spec->bytes);
+    errno = 0;
+    if (isp_tunnel(spec->get_cmd, check) != 0) {
+        if (!errno) errno = EIO;
+        return -1;
+    }
+    if (memcmp(check, expected, spec->bytes)) {
+        errno = EIO;
+        return -1;
+    }
+    return 0;
+}
+
+static int tone_override_unlocked(struct tone_spec *spec,
+                                  enum isp_tone_override requested)
+{
+    const struct tone_calibration *cal = tone_find(spec->set_cmd);
+    if (!g_quality_ready || g_isp_fd < 0 || g_quality_profile != 0) {
+        errno = EAGAIN; return -1;
+    }
+    if (spec->override == ISP_TONE_UNKNOWN) {
+        errno = EIO; return -1;
+    }
+    if (!cal || cal->sent != 1 || cal->size != spec->bytes ||
+        !spec->baseline_valid || cal->hash != spec->day_hash ||
+        quality_hash(spec->baseline, spec->bytes) != spec->day_hash) {
+        errno = ENOTSUP; return -1;
+    }
+    if (spec->set_cmd == ISP_INNER_Y_GAMMA) {
+        /* Only the known day calibration with a monotonic 10-bit LUT
+         * and the originally clear control bit is a candidate. */
+        if (quality_u16(spec->baseline + Y_GAMMA_FLAG_OFF) != 0 ||
+            quality_u16(spec->baseline) != 0 ||
+            quality_u16(spec->baseline + 2*(Y_GAMMA_POINTS - 1)) != 1023) {
+            errno = ENOTSUP; return -1;
+        }
+        for (unsigned j = 1; j < Y_GAMMA_POINTS; ++j) {
+            unsigned prev = quality_u16(spec->baseline + 2*(j - 1));
+            unsigned cur = quality_u16(spec->baseline + 2*j);
+            if (cur < prev || cur > 1023) {
+                errno = ENOTSUP; return -1;
+            }
+        }
+    } else {
+        if (quality_u32(spec->baseline) != 1) {
+            errno = ENOTSUP; return -1;
+        }
+        for (unsigned j = 0; j <= 16; ++j) {
+            const uint8_t *group = spec->baseline + 4 + j * spec->stride;
+            if (quality_u16(group + spec->flag_a) > 1 ||
+                quality_u16(group + spec->flag_b) > 1) {
+                errno = ENOTSUP; return -1;
+            }
+        }
+    }
+
+    uint8_t *mem = malloc(3 * spec->bytes);
+    if (!mem) return -1;
+    uint8_t *previous = mem;
+    uint8_t *expected = mem + spec->bytes;
+    uint8_t *check = mem + 2 * spec->bytes;
+    int ret = -1, saved_errno = EIO;
+    tone_build_payload(spec, spec->override, previous);
+    tone_build_payload(spec, requested, expected);
+    if (tone_get_exact(spec, check, previous) != 0) {
+        saved_errno = errno;
+        spec->override = ISP_TONE_UNKNOWN;
+        fprintf(stderr, "[isp] %s current attributes unverified; reload profile or restart\n",
+                spec->name);
+        goto done;
+    }
+    if (memcmp(previous, expected, spec->bytes) != 0) {
+        errno = 0;
+        if (isp_tunnel(spec->set_cmd, expected) != 0 ||
+            tone_get_exact(spec, check, expected) != 0) {
+            int restored = isp_tunnel(spec->set_cmd, previous) == 0;
+            if (tone_get_exact(spec, check, previous) != 0 || !restored) {
+                spec->override = ISP_TONE_UNKNOWN;
+                fprintf(stderr, "[isp] %s rollback unverified; reload profile or restart\n",
+                        spec->name);
+            }
+            goto done;
+        }
+    }
+    spec->override = requested;
+    ret = 0;
+done:
+    free(mem);
+    if (ret != 0) errno = saved_errno;
+    return ret;
+}
+
+int isp_set_tone_experimental(enum isp_tone_module module,
+                              enum isp_tone_override requested)
+{
+    if ((unsigned)module >= TONE_SPEC_COUNT ||
+        (unsigned)requested >= ISP_TONE_UNKNOWN) {
+        errno = EINVAL; return -1;
+    }
+    pthread_mutex_lock(&g_quality_lock);
+    int ret = tone_override_unlocked(&g_tone_specs[module], requested);
+    int saved_errno = errno;
+    pthread_mutex_unlock(&g_quality_lock);
+    if (ret != 0) errno = saved_errno;
+    return ret;
+}
+
 /* Diagnostic output bounded in caller memory. No file writes, no ISP SET,
  * no extra fd, no mmap, no continuous new polling loop. */
 static void quality_append(char *out, size_t cap, size_t *used, const char *fmt, ...)
@@ -755,6 +1099,518 @@ static void quality_append(char *out, size_t cap, size_t *used, const char *fmt,
     va_end(ap);
     if (n < 0 || (size_t)n >= cap - *used) *used = cap;
     else *used += (size_t)n;
+}
+
+/* Verified on ak_isp.ko (build ID
+ * eb2f49536ddde3a5b609543517deb81748ff1259). The tunnel recognizes
+ * WDR GET 0x8004491c (0x4228 bytes) and LCE GET 0x8004498f (0x5dc).
+ * Getters copy cached attributes, NOT the currently programmed registers.
+ * Both blocks have a u32 mode followed by one manual group and 16
+ * automatic environment groups (WDR 996 bytes; LCE 88 bytes).
+ * _set_wdr_attr reads u16s at +4 and +988 within a group; _set_lce_attr
+ * reads +0 and +2. These feed separate processing control bits.
+ * Show raw flag values/masks, not a fictional live hardware state.
+ * Bit 0 in each mask corresponds to automatic group 0. */
+static void tone_readback(char *out, size_t cap, size_t *used, uint8_t *buf)
+{
+    for (size_t i = 0; i < TONE_SPEC_COUNT; ++i) {
+        const struct tone_spec *spec = &g_tone_specs[i];
+        const struct tone_calibration *t = tone_find(spec->set_cmd);
+        /* Do not probe a different calibration ABI or incomplete load. */
+        if (g_quality_profile < 0 || !t || t->sent != 1 ||
+            t->size != spec->bytes ||
+            (spec->set_cmd == ISP_INNER_Y_GAMMA &&
+             (g_quality_profile > 1 ||
+              t->hash != (g_quality_profile == 0 ? spec->day_hash : UINT32_C(0xd98bd487))))) {
+            quality_append(out, cap, used,
+                           "ISP %s skipped (calibration unavailable or layout mismatch)\n",
+                           spec->name);
+            continue;
+        }
+        memset(buf, 0, spec->bytes);
+        errno = 0;
+        int ret = isp_tunnel(spec->get_cmd, buf);
+        int error = errno;
+        if (ret != 0) {
+            quality_append(out, cap, used, "ISP %s error ret=%d errno=%d\n",
+                           spec->name, ret, error);
+            continue;
+        }
+        uint32_t hash = quality_hash(buf, spec->bytes);
+        if (spec->set_cmd == ISP_INNER_Y_GAMMA) {
+            quality_append(out, cap, used,
+                           "ISP %s source=driver size=%zu hash=%08" PRIx32
+                           " match=%s flag290=%u curve_0_16_32_64_128=%u/%u/%u/%u/%u override=%s\n",
+                           spec->name, spec->bytes, hash,
+                           hash == t->hash ? "yes" : "no",
+                           quality_u16(buf + Y_GAMMA_FLAG_OFF),
+                           quality_u16(buf), quality_u16(buf + 32),
+                           quality_u16(buf + 64), quality_u16(buf + 128),
+                           quality_u16(buf + 256),
+                           tone_override_name(spec->override));
+            continue;
+        }
+        uint32_t mode = quality_u32(buf);
+        unsigned mask_a = 0, mask_b = 0;
+        int flags_valid = 1;
+        for (unsigned j = 0; j < 16; ++j) {
+            const uint8_t *group = buf + 4 + (j + 1U)*spec->stride;
+            unsigned a = quality_u16(group + spec->flag_a);
+            unsigned b = quality_u16(group + spec->flag_b);
+            if (a > 1 || b > 1) flags_valid = 0;
+            if (a == 1) mask_a |= 1U << j;
+            if (b == 1) mask_b |= 1U << j;
+        }
+        quality_append(out, cap, used,
+                       "ISP %s source=driver size=%zu hash=%08" PRIx32
+                       " match=%s mode=%" PRIu32 " (%s) manual_flags=%u/%u"
+                       " auto_flags_%zu/%zu=%04x/%04x auto_boolean=%s override=%s\n",
+                       spec->name, spec->bytes, hash,
+                       hash == t->hash ? "yes" : "no", mode,
+                       mode == 0 ? "manual" : mode == 1 ? "auto" : "unknown",
+                       quality_u16(buf + 4 + spec->flag_a),
+                       quality_u16(buf + 4 + spec->flag_b),
+                       spec->flag_a, spec->flag_b, mask_a, mask_b,
+                       flags_valid ? "yes" : "no",
+                       tone_override_name(spec->override));
+    }
+}
+
+/* 0x80044991 dispatch in the verified GC20C3 driver copies 0xc0c
+ * bytes (not 0xc0). The named _get_raw_hist, _get_rgb_hist and
+ * _get_yuv_hist routines each fill 256 successive u32s and an
+ * accumulator in a 0x404-byte block. These are ISP statistics, not
+ * the histogram of the decoded RTSP frame. Do not equate counts with
+ * full-resolution pixels or the accumulator with a computed mean.
+ *
+ * Snapshot only on demand; the kernel can update statistics between
+ * frames. Use 64-bit arithmetic for even the largest possible counts. */
+#define AE_HIST_BINS 256U
+#define AE_HIST_BLOCK_BYTES ((AE_HIST_BINS + 1U) * 4U)
+#define AE_STAT_BYTES (3U * AE_HIST_BLOCK_BYTES)
+_Static_assert(AE_STAT_BYTES == 0xc0c, "AE stat ABI size");
+_Static_assert(QUALITY_MAX_BYTES >= AE_STAT_BYTES, "AE stat scratch capacity");
+
+static void ae_hist_summary(char *out, size_t cap, size_t *used,
+                            const char *name, const uint8_t *hist)
+{
+    uint64_t total = 0, weighted = 0, buckets[16] = {0};
+    for (unsigned i = 0; i < AE_HIST_BINS; ++i) {
+        uint32_t count = quality_u32(hist + i * 4);
+        total += count;
+        weighted += (uint64_t)count * i;
+        buckets[i / 16] += count;
+    }
+    uint32_t accumulator = quality_u32(hist + AE_HIST_BINS * 4);
+    if (!total) {
+        quality_append(out, cap, used,
+                       "ISP AE_HIST_%s unavailable samples=0 accumulator=%" PRIu32 "\n",
+                       name, accumulator);
+        return;
+    }
+    const unsigned thresholds[] = {5, 50, 95};
+    unsigned percentile[3] = {255, 255, 255};
+    uint64_t cumulative = 0;
+    unsigned next = 0;
+    for (unsigned i = 0; i < AE_HIST_BINS && next < 3; ++i) {
+        cumulative += quality_u32(hist + i * 4);
+        while (next < 3 && cumulative * 100 >= total * thresholds[next])
+            percentile[next++] = i;
+    }
+    quality_append(out, cap, used,
+                   "ISP AE_HIST_%s samples=%" PRIu64 " mean_x10=%u"
+                   " p05=%u p50=%u p95=%u dark_pm=%u bright_pm=%u"
+                   " accumulator=%" PRIu32 " bins16_pm=",
+                   name, total, (unsigned)((weighted * 10 + total / 2) / total),
+                   percentile[0], percentile[1], percentile[2],
+                   (unsigned)((buckets[0] * 1000 + total / 2) / total),
+                   (unsigned)((buckets[15] * 1000 + total / 2) / total),
+                   accumulator);
+    for (unsigned i = 0; i < 16; ++i)
+        quality_append(out, cap, used, "%s%u", i ? "," : "",
+                       (unsigned)((buckets[i] * 1000 + total / 2) / total));
+    quality_append(out, cap, used, "\n");
+}
+
+/* These sent calibration fingerprints are a layout gate, not evidence
+ * that a different driver image with the same calibration is compatible. */
+static int ae_diagnostic_profile_verified(void)
+{
+    const struct tone_calibration *wdr = tone_find(ISP_INNER_WDR);
+    const struct tone_calibration *lce = tone_find(ISP_INNER_LCE);
+    return (g_quality_profile == 0 || g_quality_profile == 1) &&
+        wdr && lce && wdr->sent == 1 && lce->sent == 1 &&
+        wdr->size == WDR_BYTES && lce->size == LCE_BYTES &&
+        wdr->hash == (g_quality_profile == 0 ? UINT32_C(0xf8ecb136) : UINT32_C(0x07759a69)) &&
+        lce->hash == (g_quality_profile == 0 ? UINT32_C(0xa6d2bd38) : UINT32_C(0x0d3cdef0));
+}
+
+static void ae_hist_readback(char *out, size_t cap, size_t *used, uint8_t *buf)
+{
+    if (!ae_diagnostic_profile_verified()) {
+        quality_append(out, cap, used, "ISP AE_HIST skipped (unverified calibration)\n");
+        return;
+    }
+    memset(buf, 0, AE_STAT_BYTES);
+    errno = 0;
+    int ret = isp_tunnel(ISP_INNER_GET_AE_STAT, buf);
+    if (ret != 0) {
+        quality_append(out, cap, used, "ISP AE_HIST GET error ret=%d errno=%d\n",
+                       ret, errno);
+        return;
+    }
+    static const char *const names[] = {"RAW", "RGB", "YUV"};
+    for (unsigned i = 0; i < 3; ++i)
+        ae_hist_summary(out, cap, used, names[i], buf + i * AE_HIST_BLOCK_BYTES);
+}
+
+/* Extended zone getter/SET copy exactly 258 bytes of cached attributes.
+ * It is not a readback of hardware registers. The stock weights are a
+ * separate table in the exposure attribute. No autonomous mask changes,
+ * no new exposure polling, and no new SET on ordinary stock startup. */
+_Static_assert(AE_ZWEIGHT_BYTES == 258, "AE extended zone ABI size");
+_Static_assert(QUALITY_MAX_BYTES >= AE_ZWEIGHT_BYTES, "AE zone scratch capacity");
+_Static_assert(AE_GRID_INDEX_OFF + AE_GRID_BYTES <= AE_EXPOSURE_BYTES,
+               "AE grid within exposure ABI");
+
+static const char *meter_mode_name(enum isp_meter_mode mode)
+{
+    switch (mode) {
+    case ISP_METER_STOCK: return "stock";
+    case ISP_METER_CENTER: return "center";
+    case ISP_METER_WIDE: return "wide";
+    default: return "unknown";
+    }
+}
+
+static void meter_build_payload(enum isp_meter_mode mode, uint8_t out[AE_ZWEIGHT_BYTES])
+{
+    memset(out, 0, AE_ZWEIGHT_BYTES);
+    if (mode != ISP_METER_CENTER && mode != ISP_METER_WIDE) return;
+    /* Both masks use fixed blend 4/16. CENTER leaves the already saturated
+     * 32 central weights unchanged while reducing total weight (1328 to
+     * 1076). WIDE keeps a 12-column band across all eight rows, with almost
+     * the stock total (1324) for the fingerprint-gated day grid. This
+     * separates spatial weighting from the large change in total weight.
+     * Array coordinates, not a verified displayed-screen orientation. */
+    unsigned y0 = mode == ISP_METER_WIDE ? 0 : 2;
+    unsigned y1 = mode == ISP_METER_WIDE ? AE_ZONE_ROWS : 6;
+    unsigned x0 = mode == ISP_METER_WIDE ? 2 : 4;
+    unsigned x1 = mode == ISP_METER_WIDE ? 14 : 12;
+    for (unsigned y = y0; y < y1; ++y)
+        for (unsigned x = x0; x < x1; ++x)
+            quality_put16(out + 2 * (y * AE_ZONE_COLS + x), 1);
+    quality_put16(out + 2 * AE_ZONE_COUNT, AE_CENTER_BLEND);
+}
+
+static int meter_day_grid_verified_unlocked(void)
+{
+    if (g_quality_profile != 0 || !ae_diagnostic_profile_verified() ||
+        !g_meter_cal_verified || g_isp_fd < 0) {
+        errno = ENOTSUP; return -1;
+    }
+    /* One explicit read on a manual experiment (or restoration), not
+     * another polling loop. The inspected GET copies the exposure cache.
+     * Validate the actual selected-grid index and every weight before SET;
+     * the known day table is positive and fits the 4-bit register fields.
+     * Therefore the zero mask, blend 0 reconstructs its exact weights. */
+    uint8_t exposure[AE_EXPOSURE_BYTES] = {0};
+    if (isp_tunnel(ISP_INNER_GET_EXPOSURE, exposure) != 0) return -1;
+    if (quality_u32(exposure + AE_GRID_INDEX_OFF) != 0 ||
+        quality_hash(exposure + AE_GRID_INDEX_OFF, AE_GRID_BYTES) != AE_DAY_GRID_HASH) {
+        errno = ENOTSUP; return -1;
+    }
+    return 0;
+}
+
+static int meter_get_exact(const uint8_t expected[AE_ZWEIGHT_BYTES])
+{
+    uint8_t check[AE_ZWEIGHT_BYTES] = {0};
+    if (isp_tunnel(ISP_INNER_GET_AE_ZWEIGHT, check) != 0) return -1;
+    if (memcmp(check, expected, sizeof(check))) { errno = EIO; return -1; }
+    return 0;
+}
+
+static int meter_write_exact(uint8_t payload[AE_ZWEIGHT_BYTES])
+{
+    if (isp_tunnel(ISP_INNER_SET_AE_ZWEIGHT, payload) != 0) return -1;
+    return meter_get_exact(payload);
+}
+
+/* Caller holds g_quality_lock. Never block ordinary exposure/profile
+ * reload if the experimental cleanup fails: the ordinary exposure SET
+ * programs the base grid independently, but the mask cache may be stale.
+ * Lock out more experiments until verified cleanup or restart. */
+static void meter_restore_before_exposure_unlocked(void)
+{
+    if (!g_meter_touched) return;
+    uint8_t stock[AE_ZWEIGHT_BYTES];
+    meter_build_payload(ISP_METER_STOCK, stock);
+    if (meter_day_grid_verified_unlocked() == 0 && meter_write_exact(stock) == 0) {
+        g_meter_touched = 0;
+        g_meter_mode = ISP_METER_STOCK;
+    } else {
+        g_meter_mode = ISP_METER_UNKNOWN;
+        fprintf(stderr, "[isp] AE meter cleanup unverified; reload base grid or restart\n");
+    }
+}
+
+static int meter_override_unlocked(enum isp_meter_mode requested)
+{
+#ifdef AEC_CUSTOM
+    /* Software AE may write exposure continuously; not an A/B candidate. */
+    (void)requested;
+    errno = ENOTSUP; return -1;
+#else
+    if (!g_quality_ready || g_quality_profile != 0) { errno = EAGAIN; return -1; }
+    if (g_meter_mode == ISP_METER_UNKNOWN) { errno = EIO; return -1; }
+    if (meter_day_grid_verified_unlocked() != 0) return -1;
+    uint8_t previous[AE_ZWEIGHT_BYTES], next[AE_ZWEIGHT_BYTES];
+    meter_build_payload(g_meter_mode, previous);
+    meter_build_payload(requested, next);
+    if (meter_get_exact(previous) != 0) {
+        g_meter_mode = ISP_METER_UNKNOWN;
+        return -1; /* Do not overwrite an unexpected external cache. */
+    }
+    if (requested == g_meter_mode) return 0;
+    g_meter_touched = 1;
+    if (meter_write_exact(next) != 0) {
+        if (meter_write_exact(previous) != 0) {
+            g_meter_mode = ISP_METER_UNKNOWN;
+            fprintf(stderr, "[isp] AE meter rollback unverified; restart\n");
+        } else {
+            g_meter_touched = g_meter_mode != ISP_METER_STOCK;
+        }
+        errno = EIO; return -1;
+    }
+    g_meter_mode = requested;
+    g_meter_touched = requested != ISP_METER_STOCK;
+    return 0;
+#endif
+}
+
+int isp_set_meter_experimental(enum isp_meter_mode requested)
+{
+    if ((unsigned)requested >= ISP_METER_UNKNOWN) { errno = EINVAL; return -1; }
+    pthread_mutex_lock(&g_quality_lock);
+    int ret = meter_override_unlocked(requested);
+    int saved_errno = errno;
+    pthread_mutex_unlock(&g_quality_lock);
+    if (ret != 0) errno = saved_errno;
+    return ret;
+}
+
+/* Exposure writes are serialized with the calibration load and metering
+ * control. Native per-frame GETs keep their existing timing. */
+void isp_ae_get_requested(uint32_t out[ISP_AE_FIELDS])
+{
+    pthread_mutex_lock(&g_quality_lock);
+    memcpy(out, g_ae_requested, sizeof(g_ae_requested));
+    pthread_mutex_unlock(&g_quality_lock);
+}
+
+static void ae_values_unlocked(const uint8_t *p, uint32_t out[ISP_AE_FIELDS])
+{
+    for (unsigned i = 0; i < ISP_AE_FIELDS; ++i)
+        out[i] = quality_u32(p + g_ae_offsets[i]);
+}
+
+static void ae_expected_unlocked(uint32_t out[ISP_AE_FIELDS])
+{
+    for (unsigned i = 0; i < ISP_AE_FIELDS; ++i)
+        out[i] = g_ae_requested[i] ? g_ae_requested[i] : g_ae_stock[i];
+}
+
+static int ae_read_unlocked(uint8_t buf[AE_EXPOSURE_BYTES])
+{
+    memset(buf, 0, AE_EXPOSURE_BYTES);
+    int ret = isp_tunnel(ISP_INNER_GET_EXPOSURE, buf);
+    if (ret > 0) { errno = EIO; return -1; }
+    return ret;
+}
+
+#ifndef AEC_CUSTOM
+static int ae_write_exact_unlocked(uint8_t buf[AE_EXPOSURE_BYTES],
+                                   const uint32_t expected[ISP_AE_FIELDS])
+{
+    for (unsigned i = 0; i < ISP_AE_FIELDS; ++i)
+        quality_put32(buf + g_ae_offsets[i], expected[i]);
+    /* Do not recursively acquire g_quality_lock through isp_tunnel's SET.
+     * The caller has already verified that the meter is stock. */
+    struct isp_cmd_wrapper w = {0};
+    w.flag = 1;
+    w.inner_cmd = ISP_INNER_SET_EXPOSURE;
+    w.payload = buf;
+    if (ioctl(g_isp_fd, ISP_IOCTL_CMD, &w) != 0) return -1;
+    if (ae_read_unlocked(buf) != 0) return -1;
+    uint32_t actual[ISP_AE_FIELDS];
+    ae_values_unlocked(buf, actual);
+    if (memcmp(actual, expected, sizeof(actual)) ||
+        quality_u32(buf + 32) != g_ae_stock_min ||
+        quality_u32(buf + 60) != g_ae_stock_step) {
+        errno = EIO;
+        return -1;
+    }
+    return 0;
+}
+
+static int ae_override_unlocked(enum isp_ae_field field, uint32_t value)
+{
+    if (!g_quality_ready || g_quality_profile != 0 || !g_ae_fps_ready) {
+        errno = EAGAIN; return -1;
+    }
+    if (g_ae_unknown) { errno = EIO; return -1; }
+    if (!g_ae_stock_valid || !g_meter_cal_verified ||
+        !ae_diagnostic_profile_verified() || g_isp_fd < 0) {
+        errno = ENOTSUP; return -1;
+    }
+    /* A full EXPOSURE SET can overwrite the experimental zone weights.
+     * Require stock instead of silently cancelling a concurrent A/B test. */
+    if (g_meter_mode != ISP_METER_STOCK || g_meter_touched) {
+        errno = EBUSY; return -1;
+    }
+    if (field == ISP_AE_EXP_MAX) {
+        if (value && (value < g_ae_stock_min || value < g_ae_stock_step ||
+                      value > g_ae_stock[ISP_AE_EXP_MAX])) {
+            errno = ERANGE; return -1;
+        }
+    } else if (value > 25) {
+        /* Conservative experimental range (existing tests used 10..25). */
+        errno = ERANGE; return -1;
+    }
+    uint8_t buf[AE_EXPOSURE_BYTES];
+    if (ae_read_unlocked(buf) != 0) return -1;
+    if (quality_u32(buf + AE_GRID_INDEX_OFF) != 0 ||
+        quality_hash(buf + AE_GRID_INDEX_OFF, AE_GRID_BYTES) != AE_DAY_GRID_HASH ||
+        quality_u32(buf + 32) != g_ae_stock_min ||
+        quality_u32(buf + 60) != g_ae_stock_step) {
+        errno = ENOTSUP; return -1;
+    }
+    uint8_t stock_meter[AE_ZWEIGHT_BYTES];
+    meter_build_payload(ISP_METER_STOCK, stock_meter);
+    if (meter_get_exact(stock_meter) != 0) return -1;
+    uint32_t previous[ISP_AE_FIELDS], next[ISP_AE_FIELDS], actual[ISP_AE_FIELDS];
+    ae_expected_unlocked(previous);
+    ae_values_unlocked(buf, actual);
+    if (memcmp(actual, previous, sizeof(actual))) {
+        /* Driver timing or another writer changed the cache. Do not guess. */
+        g_ae_unknown = 1;
+        errno = EIO; return -1;
+    }
+    memcpy(next, previous, sizeof(next));
+    next[field] = value ? value : g_ae_stock[field];
+    if (memcmp(next, previous, sizeof(next)) &&
+        ae_write_exact_unlocked(buf, next) != 0) {
+        /* Re-read rather than replay old dynamic/private AE state. Only
+         * restore the four tracked words; a failed rollback locks out SETs. */
+        if (ae_read_unlocked(buf) != 0 ||
+            ae_write_exact_unlocked(buf, previous) != 0) {
+            g_ae_unknown = 1;
+            fprintf(stderr, "[isp] AE override rollback unverified; reload profile or restart\n");
+        }
+        errno = EIO; return -1;
+    }
+    g_ae_requested[field] = value;
+    return 0;
+}
+#endif
+
+int isp_ae_set_override(enum isp_ae_field field, uint32_t value)
+{
+    if ((unsigned)field >= ISP_AE_FIELDS) { errno = EINVAL; return -1; }
+#ifdef AEC_CUSTOM
+    (void)value;
+    errno = ENOTSUP; return -1;
+#else
+    pthread_mutex_lock(&g_quality_lock);
+    int ret = ae_override_unlocked(field, value);
+    int saved_errno = errno;
+    pthread_mutex_unlock(&g_quality_lock);
+    errno = saved_errno;
+    return ret;
+#endif
+}
+
+int isp_ae_report(char *out, size_t cap)
+{
+    pthread_mutex_lock(&g_quality_lock);
+    int ret = -1;
+    if (!g_quality_ready || g_quality_profile < 0 || !g_ae_fps_ready) {
+        errno = EAGAIN; goto done;
+    }
+    if (!g_ae_stock_valid || !ae_diagnostic_profile_verified()) {
+        errno = ENOTSUP; goto done;
+    }
+    uint8_t buf[AE_EXPOSURE_BYTES];
+    if (ae_read_unlocked(buf) != 0) goto done;
+    uint32_t actual[ISP_AE_FIELDS], expected[ISP_AE_FIELDS];
+    ae_values_unlocked(buf, actual);
+    ae_expected_unlocked(expected);
+    int match = !g_ae_unknown && !memcmp(actual, expected, sizeof(actual)) &&
+        quality_u32(buf + 32) == g_ae_stock_min &&
+        quality_u32(buf + 60) == g_ae_stock_step;
+    int n = snprintf(out, cap,
+        "ae.effective source=driver_cache profile=%s max=%u min=%u step=%u stable=%u hold=%u speed=%u stock=%u/%u/%u/%u requested=%u/%u/%u/%u match=%s",
+        g_quality_profile == 0 ? "day" : "night",
+        actual[0], quality_u32(buf + 32), quality_u32(buf + 60),
+        actual[1], actual[2], actual[3],
+        g_ae_stock[0], g_ae_stock[1], g_ae_stock[2], g_ae_stock[3],
+        g_ae_requested[0], g_ae_requested[1], g_ae_requested[2], g_ae_requested[3],
+        match ? "yes" : "no");
+    if (n < 0 || (size_t)n >= cap) { errno = ENOSPC; goto done; }
+    ret = 0;
+done:
+    {
+        int saved_errno = errno;
+        pthread_mutex_unlock(&g_quality_lock);
+        errno = saved_errno;
+    }
+    return ret;
+}
+
+static void ae_zweight_readback(char *out, size_t cap, size_t *used, uint8_t *buf)
+{
+    if (!ae_diagnostic_profile_verified()) {
+        quality_append(out, cap, used, "ISP AE_ZWEIGHT skipped (unverified calibration)\n");
+        return;
+    }
+    memset(buf, 0, AE_ZWEIGHT_BYTES);
+    errno = 0;
+    int ret = isp_tunnel(ISP_INNER_GET_AE_ZWEIGHT, buf);
+    if (ret != 0) {
+        quality_append(out, cap, used, "ISP AE_ZWEIGHT GET error ret=%d errno=%d\n", ret, errno);
+        return;
+    }
+    unsigned nonzero = 0, min = UINT16_MAX, max = 0;
+    char mask[AE_ZONE_COUNT + AE_ZONE_ROWS];
+    size_t off = 0;
+    for (unsigned y = 0; y < AE_ZONE_ROWS; ++y) {
+        if (y) mask[off++] = '/';
+        for (unsigned x = 0; x < AE_ZONE_COLS; ++x) {
+            unsigned v = quality_u16(buf + 2 * (y * AE_ZONE_COLS + x));
+            if (v) ++nonzero;
+            if (v < min) min = v;
+            if (v > max) max = v;
+            mask[off++] = v ? '1' : '0';
+        }
+    }
+    mask[off] = 0;
+    /* Separate summary and mask to keep both lines below the control
+     * reply limit; mask is in driver array order, not proven screen axes. */
+    quality_append(out, cap, used,
+                   "ISP AE_ZWEIGHT source=cache size=%u hash=%08" PRIx32
+                   " rows=%u cols=%u blend_raw=%u nonzero=%u min=%u max=%u\n",
+                   AE_ZWEIGHT_BYTES, quality_hash(buf, AE_ZWEIGHT_BYTES),
+                   AE_ZONE_ROWS, AE_ZONE_COLS, quality_u16(buf + 2 * AE_ZONE_COUNT),
+                   nonzero, min, max);
+    quality_append(out, cap, used, "ISP AE_ZWEIGHT_MASK %s\n", mask);
+    uint8_t expected[AE_ZWEIGHT_BYTES];
+    meter_build_payload(g_meter_mode, expected);
+    quality_append(out, cap, used, "ISP AE_METER override=%s cache_match=%s day_grid_cal=%s\n",
+                   meter_mode_name(g_meter_mode),
+                   g_meter_mode == ISP_METER_UNKNOWN ? "unknown" :
+                   memcmp(buf, expected, sizeof(expected)) ? "no" : "yes",
+                   g_meter_cal_verified ? "verified" : "no");
 }
 
 int isp_quality_report(char *out, size_t cap)
@@ -800,6 +1656,26 @@ int isp_quality_report(char *out, size_t cap)
                            quality_u16(buf+12), quality_u16(buf+14), quality_u16(buf+16),
                            quality_nonzero(buf+AWB_TABLE_OFFSET, b->size-AWB_TABLE_OFFSET));
     }
+    for (size_t i = 0; i < TONE_CAL_COUNT; ++i) {
+        const struct tone_calibration *t = &g_tone_cal[i];
+        if (!t->sent) {
+            quality_append(out, cap, &used, "ISP %s source=calibration sent=0\n",
+                           t->name);
+            continue;
+        }
+        quality_append(out, cap, &used,
+                       "ISP %s source=calibration size=%zu nonzero=%zu hash=%08" PRIx32
+                       " sent=%d ret=%d errno=%d raw=",
+                       t->name, t->size, t->nonzero, t->hash,
+                       t->sent, t->result, t->error);
+        size_t n = t->size < sizeof(t->prefix) ? t->size : sizeof(t->prefix);
+        for (size_t j = 0; j < n; ++j)
+            quality_append(out, cap, &used, "%02x", t->prefix[j]);
+        quality_append(out, cap, &used, "\n");
+    }
+    tone_readback(out, cap, &used, buf);
+    ae_hist_readback(out, cap, &used, buf);
+    ae_zweight_readback(out, cap, &used, buf);
     static const struct { const char *name; uint32_t cmd; size_t size; } stats[] = {
         {"AWB_RUN",  ISP_INNER_GET_AWB_RUN_INFO, 64},
         {"AWB_STAT", ISP_INNER_GET_AWB_STAT, 9376},
@@ -1005,9 +1881,12 @@ static int32_t clamp_nonneg(int32_t v) { return v < 0 ? 0 : v; }
 
 int isp_set_brightness(int value /* -50..50 */)
 {
+    pthread_mutex_lock(&g_quality_lock);
+    meter_restore_before_exposure_unlocked();
+    int ret = -1;
     uint8_t buf[EXPO_BUF_SIZE];
     memset(buf, 0, sizeof(buf));
-    if (isp_tunnel(ISP_INNER_GET_EXPOSURE, buf) != 0) return -1;
+    if (isp_tunnel(ISP_INNER_GET_EXPOSURE, buf) != 0) goto done;
 
     if (!g_brightness_baseline_valid) {
         g_brightness_primary_baseline = *(int32_t *)(buf + BRIGHTNESS_PRIMARY_REF_OFF);
@@ -1022,7 +1901,18 @@ int isp_set_brightness(int value /* -50..50 */)
         *(int32_t *)(buf + BRIGHTNESS_TABLE_OFF + i * 4) =
             clamp_nonneg(g_brightness_table_baseline[i] + value);
 
-    return isp_tunnel(ISP_INNER_SET_EXPOSURE, buf);
+    struct isp_cmd_wrapper w = {0};
+    w.flag = 1;
+    w.inner_cmd = ISP_INNER_SET_EXPOSURE;
+    w.payload = buf;
+    ret = ioctl(g_isp_fd, ISP_IOCTL_CMD, &w);
+done:
+    {
+        int saved_errno = errno;
+        pthread_mutex_unlock(&g_quality_lock);
+        errno = saved_errno;
+    }
+    return ret;
 }
 
 /* Sharpness live tuning — isp_set_effect type 4, verified via disassembly
