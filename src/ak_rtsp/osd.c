@@ -268,7 +268,8 @@ static void osd_put_pixel(uint8_t *slice, int x, int y,
 
 /* Preserve the original timestamp's font, scaling and two-pass compositing. */
 static void osd_draw_text_scaled(uint8_t *slice, const char *text, int x0,
-                                 int pitch, int limit, int y0, int scale_y)
+                                 int pitch, int limit, int y0, int scale_y,
+                                 int outline_x)
 {
     /*
      * Two rendering passes:
@@ -292,7 +293,7 @@ static void osd_draw_text_scaled(uint8_t *slice, const char *text, int x0,
 
                             if (pass == 0) {
                                 for (int dy = -1; dy <= 1; dy++)
-                                    for (int dx = -1; dx <= 1; dx++)
+                                    for (int dx = -outline_x; dx <= outline_x; dx++)
                                         osd_put_pixel(slice,
                                             x + dx, y + dy,
                                             COLOR_IDX_BLACK);
@@ -311,7 +312,7 @@ static void osd_draw_text_scaled(uint8_t *slice, const char *text, int x0,
 static void osd_draw_text(uint8_t *slice, const char *text, int x0,
                           int pitch, int limit)
 {
-    osd_draw_text_scaled(slice, text, x0, pitch, limit, 2, 4);
+    osd_draw_text_scaled(slice, text, x0, pitch, limit, 2, 4, 1);
 }
 
 static void osd_draw_timestamp(uint8_t *slice)
@@ -336,10 +337,19 @@ static void osd_draw_timestamp(uint8_t *slice)
     if (OSD_WIDTH == OSD_WIDTH_WIDE || g_wifi_format == OSD_WIFI_OFF)
         osd_draw_text(slice, stamp, 8, 16, 19);
     else if (g_wifi_format == OSD_WIFI_ALL)
-        osd_draw_text_scaled(slice, stamp, 8, 16, 19, 1, 2);
+        osd_draw_text_scaled(slice, stamp, 8, 16, 19, 1, 2, 1);
     else
         osd_draw_text(slice, stamp, 4,
                       g_wifi_format == OSD_WIFI_DBM ? 12 : 13, 19);
+}
+
+/* Wi-Fi strokes and horizontal outlines occupy complete 4-bpp bytes.
+ * This avoids alternating pixels if the hardware orders nibbles differently.
+ * Keep the timestamp and DMA geometry exactly as before. */
+static void osd_draw_wifi_text(uint8_t *slice, const char *text, int x0,
+                               int pitch, int limit, int y0, int scale_y)
+{
+    osd_draw_text_scaled(slice, text, x0, pitch, limit, y0, scale_y, 2);
 }
 
 static void osd_draw_wifi_bars_at(uint8_t *slice, int bars, int left,
@@ -352,10 +362,10 @@ static void osd_draw_wifi_bars_at(uint8_t *slice, int bars, int left,
         const int y0 = bottom - height;
 
         for (int y = y0 - 1; y <= bottom; y++) {
-            for (int x = x0 - 1; x <= x0 + width; x++) {
-                int outer = x == x0 - 1 || x == x0 + width ||
+            for (int x = x0 - 2; x < x0 + width + 2; x++) {
+                int outer = x < x0 || x >= x0 + width ||
                             y == y0 - 1 || y == bottom;
-                int edge = x == x0 || x == x0 + width - 1 ||
+                int edge = x < x0 + 2 || x >= x0 + width - 2 ||
                            y == y0 || y == bottom - 1;
                 if (outer)
                     osd_put_pixel(slice, x, y, COLOR_IDX_BLACK);
@@ -369,8 +379,8 @@ static void osd_draw_wifi_bars_at(uint8_t *slice, int bars, int left,
 static void osd_draw_wifi_bars(uint8_t *slice, int bars)
 {
     osd_draw_wifi_bars_at(slice, bars,
-                          OSD_WIDTH == OSD_WIDTH_WIDE ? 320 : 265,
-                          13, 9, 29, 7, 6);
+                          OSD_WIDTH == OSD_WIDTH_WIDE ? 320 : 264,
+                          12, 8, 29, 7, 6);
 }
 
 static int osd_wifi_percent(int quality)
@@ -398,13 +408,13 @@ static void osd_draw_wifi_all(uint8_t *slice)
 
     /* Missing measurements use hollow bars and explicit placeholders. */
     if (OSD_WIDTH == OSD_WIDTH_WIDE) {
-        osd_draw_wifi_bars_at(slice, bars, 320, 12, 9, 29, 7, 6);
-        osd_draw_text(slice, percent_label, 373, 12, 4);
-        osd_draw_text(slice, dbm_label, 428, 12, 7);
+        osd_draw_wifi_bars_at(slice, bars, 320, 12, 8, 29, 7, 6);
+        osd_draw_wifi_text(slice, percent_label, 374, 12, 4, 7, 3);
+        osd_draw_wifi_text(slice, dbm_label, 428, 12, 7, 7, 3);
     } else {
-        osd_draw_wifi_bars_at(slice, bars, 8, 9, 6, 30, 4, 3);
-        osd_draw_text_scaled(slice, percent_label, 53, 14, 4, 17, 2);
-        osd_draw_text_scaled(slice, dbm_label, 123, 14, 7, 17, 2);
+        osd_draw_wifi_bars_at(slice, bars, 8, 10, 6, 30, 4, 3);
+        osd_draw_wifi_text(slice, percent_label, 54, 14, 4, 17, 2);
+        osd_draw_wifi_text(slice, dbm_label, 124, 14, 7, 17, 2);
     }
 }
 
@@ -435,7 +445,7 @@ static void osd_draw_wifi(uint8_t *slice)
     /* Compact keeps its old alignment; wide starts after the timestamp. */
     int count = (int)strlen(label);
     int x0 = OSD_WIDTH == OSD_WIDTH_WIDE ? 320 : 308 - 12 * (count - 1);
-    osd_draw_text(slice, label, x0, 12, 7);
+    osd_draw_wifi_text(slice, label, x0, 12, 7, 7, 3);
 }
 
 static void osd_draw_overlay(uint8_t *slice)
